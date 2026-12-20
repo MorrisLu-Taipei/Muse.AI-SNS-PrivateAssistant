@@ -3,9 +3,9 @@
 //! 方向：自己寫、Rust、.env 參數設定、直接裝 User 本機、不用 Docker、
 //! 不用 LineBridge、不開後門（不用 SSH / Tunnel）、不用 GitHub 當中繼、
 //! 不用雲端儲存。Daemon 在 User PC、LINE/WeChat 登入狀態下唯讀白名單，
-//! 寫入本機 Muse 程式的 inbox/events/（daemon 唯寫），Muse 收到馬上讀，
+//! 寫入本機 Muse 程式的 inbox/events/（daemon 唯寫），Muse 每 5 分鐘批次讀（可調 10 分鐘；無新訊息不呼叫 AI），
 //! 狀態寫 state/（Muse 唯寫），提醒 User 回復並記錄回復，讀訊息帶上下文。
-//! 不用地端 AI：分析時白名單訊息會送往雲端 AI API，所以進 inbox 前
+//! 不用地端 AI：分析統一使用 Muse AI（雲端），所以進 inbox 前
 //! 必做敏感資訊遮罩（OTP / 密碼 / 卡號）；v0.1 還不讀內容，先不涉及。
 //!
 //! v0.1 只做 POC 第一步：盤點本機資料檔（相對路徑/大小/修改時間），
@@ -45,6 +45,15 @@ struct Config {
     context_after: u64,
     line_data_dir: String,
     wechat_data_dir: String,
+    muse_analyze_interval_secs: u64,
+    retention_days: u64,
+    pii_guardrail_enabled: bool,
+    pii_mask_otp: bool,
+    pii_mask_secrets: bool,
+    pii_mask_id: bool,
+    pii_mask_card: bool,
+    pii_mask_phone: bool,
+    pii_mask_email: bool,
 }
 
 impl Default for Config {
@@ -60,6 +69,15 @@ impl Default for Config {
             context_after: 0,
             line_data_dir: String::new(),
             wechat_data_dir: String::new(),
+            muse_analyze_interval_secs: 300,
+            retention_days: 90,
+            pii_guardrail_enabled: true,
+            pii_mask_otp: true,
+            pii_mask_secrets: true,
+            pii_mask_id: true,
+            pii_mask_card: true,
+            pii_mask_phone: false,
+            pii_mask_email: false,
         }
     }
 }
@@ -75,12 +93,12 @@ fn unquote(s: &str) -> String {
         let mut out = String::with_capacity(inner.len());
         let mut chars = inner.chars();
         while let Some(c) = chars.next() {
-            if c == '\' {
+            if c == '\\' {
                 match chars.next() {
-                    Some('\') => out.push('\'),
+                    Some('\\') => out.push('\\'),
                     Some('"') => out.push('"'),
-                    Some(other) => { out.push('\'); out.push(other); }
-                    None => out.push('\'),
+                    Some(other) => { out.push('\\'); out.push(other); }
+                    None => out.push('\\'),
                 }
             } else { out.push(c); }
         }
@@ -96,7 +114,7 @@ fn strip_inline_comment(value: &str) -> &str {
     for i in 0..bytes.len() {
         let b = bytes[i];
         if esc { esc = false; continue; }
-        if in_dq && b == b'\' { esc = true; continue; }
+        if in_dq && b == b'\\' { esc = true; continue; }
         match b {
             b'"' if !in_sq => in_dq = !in_dq,
             b'\'' if !in_dq => in_sq = !in_sq,
@@ -115,7 +133,7 @@ fn split_list(v: &str) -> Vec<String> {
     let (mut in_dq, mut in_sq, mut esc) = (false, false, false);
     for c in v.chars() {
         if esc { cur.push(c); esc = false; continue; }
-        if in_dq && c == '\' { cur.push(c); esc = true; continue; }
+        if in_dq && c == '\\' { cur.push(c); esc = true; continue; }
         match c {
             '"' if !in_sq => { in_dq = !in_dq; cur.push(c); }
             '\'' if !in_dq => { in_sq = !in_sq; cur.push(c); }
@@ -148,6 +166,10 @@ fn parse_config(text: &str) -> Result<Config, String> {
                 .map_err(|_| format!("{key} 必須是非負整數，收到: {v}"))
         };
         let parse_list = |v: &str| -> Vec<String> { split_list(v) };
+        let parse_bool = |v: &str| -> Result<bool, String> {
+            match v { "true" => Ok(true), "false" => Ok(false),
+                other => Err(format!("{key} 只能是 true 或 false，收到: {other}")) }
+        };
         match key {
             "INBOX_DIR" => cfg.inbox_dir = unquote(value),
             "READ_INTERVAL_SEC" => cfg.read_interval_secs = parse_num(value)?,
@@ -165,9 +187,22 @@ fn parse_config(text: &str) -> Result<Config, String> {
             "CONTEXT_AFTER" => cfg.context_after = parse_num(value)?,
             "LINE_DATA_DIR" => cfg.line_data_dir = unquote(value),
             "WECHAT_DATA_DIR" => cfg.wechat_data_dir = unquote(value),
+            "MUSE_ANALYZE_INTERVAL_SEC" => cfg.muse_analyze_interval_secs = parse_num(value)?,
+            "RETENTION_DAYS" => cfg.retention_days = parse_num(value)?,
+            "PII_GUARDRAIL_ENABLED" => cfg.pii_guardrail_enabled = parse_bool(value)?,
+            "PII_MASK_OTP" => cfg.pii_mask_otp = parse_bool(value)?,
+            "PII_MASK_SECRETS" => cfg.pii_mask_secrets = parse_bool(value)?,
+            "PII_MASK_ID" => cfg.pii_mask_id = parse_bool(value)?,
+            "PII_MASK_CARD" => cfg.pii_mask_card = parse_bool(value)?,
+            "PII_MASK_PHONE" => cfg.pii_mask_phone = parse_bool(value)?,
+            "PII_MASK_EMAIL" => cfg.pii_mask_email = parse_bool(value)?,
             other => return Err(format!("未知設定項: {other}（第 {} 行）", lineno + 1)),
         }
     }
+    if cfg.muse_analyze_interval_secs == 0 {
+        return Err("MUSE_ANALYZE_INTERVAL_SEC 必須大於 0（預設 300，可調 600）".to_string());
+    }
+    // RETENTION_DAYS: 正整數 = 自動清除天數；0 = 手動清（F6 明確定義）
     if !cfg.dry_run && cfg.inbox_dir.trim().is_empty() {
         return Err("DRY_RUN=false 時 INBOX_DIR 不可為空".to_string());
     }
@@ -241,7 +276,7 @@ fn inventory(
 ) {
     if depth > 6 || out.len() >= MAX_FILES {
         if !*truncated {
-            eprintln!("警告: {platform} 盤點截斷（depth>{depth} 或已達 MAX_FILES={MAX_FILES}）");
+            eprintln!("警告: {platform} 盤點截斷（{}）", if depth > 6 { "depth > 6" } else { "已達 MAX_FILES" });
         }
         *truncated = true;
         return;
@@ -250,8 +285,10 @@ fn inventory(
         Ok(e) => e,
         Err(e) => {
             *errors += 1;
-            let rel = dir.strip_prefix(base).map(|r| r.display().to_string())
+            let rel_raw = dir.strip_prefix(base).map(|r| r.display().to_string())
                 .unwrap_or_else(|_| dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+            let rel = rel_raw.split(['/', '\\']).enumerate()
+                .map(|(i, c)| mask_component(platform, i, c)).collect::<Vec<_>>().join("/");
             eprintln!("警告: {platform} 無法讀取 {rel}: {:?}", e.kind());
             return;
         }
@@ -420,11 +457,7 @@ fn run_once(cfg: &Config) -> Result<PathBuf, String> {
     let out_dir = if cfg.dry_run {
         PathBuf::from("outbox")
     } else {
-        let inbox = PathBuf::from(&cfg.inbox_dir);
-        if !inbox.is_dir() {
-            return Err(format!("INBOX_DIR 不存在或不是目錄: {}（請先建立並確認路徑）", inbox.display()));
-        }
-        inbox.join("status")
+        PathBuf::from(&cfg.inbox_dir).join("status")
     };
     fs::create_dir_all(&out_dir).map_err(|e| format!("無法建立 {}: {e}", out_dir.display()))?;
     let out_path = out_dir.join("inventory-latest.json");
@@ -506,6 +539,11 @@ fn main() -> ExitCode {
         }
     };
 
+    // S3: DRY_RUN=false 且 INBOX_DIR 不存在是設定錯誤，啟動即 fail-closed，不進重試迴圈。
+    if !cfg.dry_run && !Path::new(&cfg.inbox_dir).is_dir() {
+        eprintln!("設定錯誤: INBOX_DIR 不存在或不是目錄: {}（請先建立並確認路徑）", cfg.inbox_dir);
+        return ExitCode::FAILURE;
+    }
     let mut backoff_secs: u64 = 30;
     loop {
         match run_once(&cfg) {
@@ -547,6 +585,15 @@ mod tests {
     #[test]
     fn list_with_comma() {
         assert_eq!(split_list(r#""張三, 業務",李四"#), vec!["張三, 業務", "李四"]);
+    }
+    #[test]
+    fn parse_founder_params() {
+        let c = parse_config("MUSE_ANALYZE_INTERVAL_SEC=600\nRETENTION_DAYS=90\nPII_MASK_PHONE=true\n").unwrap();
+        assert_eq!(c.muse_analyze_interval_secs, 600);
+        assert_eq!(c.retention_days, 90);
+        assert!(c.pii_mask_phone && c.pii_mask_otp && !c.pii_mask_email);
+        assert!(parse_config("PII_MASK_OTP=yes\n").is_err());
+        assert!(parse_config("MUSE_ANALYZE_INTERVAL_SEC=0\n").is_err());
     }
     #[test]
     fn mask_wechat_first_level() {

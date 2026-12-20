@@ -2,7 +2,7 @@
 
 不經 GitHub、不經雲端儲存。Daemon 只寫本機 `inbox/events/`（append-only、atomic write：
 先寫 `.tmp` 再 rename），Muse 只寫 `state/`（已讀 / 待回 / 已回復），兩邊永不同改同一檔，
-避免雙寫衝突。分析時白名單訊息會送往雲端 AI API（不用地端 AI），所以進 inbox 前
+避免雙寫衝突。分析統一使用 Muse AI（雲端，不用地端 AI）；Muse 每 5 分鐘批次讀（可調 10 分鐘），無新訊息不呼叫 AI，所以進 inbox 前
 必做敏感資訊遮罩（OTP / 密碼 / 卡號 / 身分證字號）。
 
 ## 事件（daemon 唯寫）`inbox/events/YYYY-MM-DD.jsonl`，一行一則
@@ -16,7 +16,9 @@
   "message_id": "平台訊息 id；沒有就用時間+發送者+內容+序號雜湊，避免同秒連發碰撞",
   "sender": "發送者",
   "sent_at": "2026-12-20T15:47:00+08:00",
-  "text": "訊息內容（已遮罩敏感資訊）"
+  "text": "訊息內容（已遮罩敏感資訊）",
+  "pii_redacted": true,
+  "redacted_types": ["otp"]
 }
 ```
 
@@ -34,14 +36,17 @@
   "platform": "line",
   "chat_id": "...",
   "message_id": "...",
-  "needs_reply": true,
-  "replied": null
+  "status": "pending",
+  "suggested_reply": "Muse 建議回復內容",
+  "replied_at": null,
+  "notified_at": "2026-12-20T15:47:00+08:00"
 }
 ```
 
-- `needs_reply`：Muse 判斷是否需要 User 回復；需要就在 SNS 專區 / 私人聊天提醒。
-- `replied`：User 回復後由 Muse 補記 `{"text": "回復內容", "at": "時間"}`，
-  或在 Dashboard 標記已回復，避免重複提醒。
+- `status`：`pending` | `done` | `dismissed`。SNS 專區 TODO（含 `suggested_reply`）打勾 = 已回復，寫 `done` + `replied_at`。
+- 以 `platform + chat_id + message_id` 防重複跳回 TODO。
+- 保留清理（RETENTION_DAYS 預設 90，0=手動清）：清過期 `inbox/events/` 與 `state/` 的 done/dismissed，保護 pending 不清。
+- Dashboard 唯讀顯示非機密設定參數，不顯示憑證。
 
 ## 敏感遮罩（v0.2 前訂定）
 
