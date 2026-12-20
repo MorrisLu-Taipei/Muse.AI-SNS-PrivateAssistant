@@ -31,7 +31,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_FILES: usize = 10_000;
 // FileStorage: 一般 PC WeChat DB 在 Msg/，故跳過以省掃描；若 POC 實測特定版本 DB 在 FileStorage/ 再調整。
-const SKIP_DIRS: [&str; 6] = ["Image", "Video", "Cache", "MsgAttach", "FileStorage", "Temp"];
+// login: 明確排除 WeChat 4.x 登入／金鑰目錄（含 key_info.db），絕不列出或讀取。
+const SKIP_DIRS: [&str; 7] = ["Image", "Video", "Cache", "MsgAttach", "FileStorage", "Temp", "login"];
 
 #[derive(Debug)]
 struct Config {
@@ -285,10 +286,14 @@ fn inventory(
         Ok(e) => e,
         Err(e) => {
             *errors += 1;
-            let rel_raw = dir.strip_prefix(base).map(|r| r.display().to_string())
-                .unwrap_or_else(|_| dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-            let rel = rel_raw.split(['/', '\\']).enumerate()
-                .map(|(i, c)| mask_component(platform, i, c)).collect::<Vec<_>>().join("/");
+            let rel = if dir == base {
+                "<data_dir>".to_string()
+            } else {
+                let rel_raw = dir.strip_prefix(base).map(|r| r.display().to_string())
+                    .unwrap_or_else(|_| dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+                rel_raw.split(['/', '\\']).enumerate()
+                    .map(|(i, c)| mask_component(platform, i, c)).collect::<Vec<_>>().join("/")
+            };
             eprintln!("警告: {platform} 無法讀取 {rel}: {:?}", e.kind());
             return;
         }
@@ -321,6 +326,12 @@ fn inventory(
             inventory(platform, base, &path, extensions, out, errors, truncated, depth + 1);
         } else if ft.is_file() {
             if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                // 明確排除 WeChat 4.x 金鑰檔 key_info.db
+                if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+                    if fname.eq_ignore_ascii_case("key_info.db") {
+                        continue;
+                    }
+                }
                 if extensions.iter().any(|wanted| ext.eq_ignore_ascii_case(wanted)) {
                     // 只有副檔名符合才呼 metadata，減少 syscall
                     let meta = entry.metadata().ok();
@@ -365,9 +376,83 @@ fn default_line_dir() -> PathBuf {
     PathBuf::from("LINE/Data")
 }
 
+/// 解析 WeChat 設定 .ini 內的根路徑文字（僅接受合法絕對路徑或 MyDocument:）。
+fn parse_wechat_ini_root(raw: &str, user_profile: Option<&str>) -> Option<PathBuf> {
+    let v = raw.trim().trim_start_matches('\u{feff}');
+    if v.is_empty() {
+        return None;
+    }
+    if v.eq_ignore_ascii_case("MyDocument:") {
+        return user_profile.map(|p| PathBuf::from(p).join("Documents"));
+    }
+    let bytes = v.as_bytes();
+    let is_win_abs = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if is_win_abs || v.starts_with('/') {
+        return Some(PathBuf::from(v));
+    }
+    None
+}
+
+/// 自動偵測 WeChat 資料夾（支援 4.x xwechat_files、3.9 WeChat Files、搬移路徑與 OneDrive）。
 fn default_wechat_dir() -> PathBuf {
-    if let Ok(profile) = env::var("USERPROFILE") {
-        return PathBuf::from(profile).join("Documents").join("WeChat Files");
+    let appdata = env::var("APPDATA").ok();
+    let profile = env::var("USERPROFILE").ok();
+    let onedrive = env::var("OneDrive").ok();
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    // 1. WeChat 4.x (xwechat) 設定檔指向的 <root>\xwechat_files
+    if let Some(ad) = appdata.as_deref() {
+        let cfg_dir = PathBuf::from(ad).join("Tencent").join("xwechat").join("config");
+        if let Ok(entries) = fs::read_dir(&cfg_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let is_ini = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("ini"))
+                    == Some(true);
+                if is_ini {
+                    if let Ok(raw) = fs::read_to_string(&p) {
+                        if let Some(root) = parse_wechat_ini_root(&raw, profile.as_deref()) {
+                            candidates.push(root.join("xwechat_files"));
+                        }
+                    }
+                }
+            }
+        }
+        // 2. WeChat 3.9 設定檔指向的 <root>\WeChat Files
+        let ini39 = PathBuf::from(ad)
+            .join("Tencent")
+            .join("WeChat")
+            .join("All Users")
+            .join("config")
+            .join("3ebffe94.ini");
+        if let Ok(raw) = fs::read_to_string(&ini39) {
+            if let Some(root) = parse_wechat_ini_root(&raw, profile.as_deref()) {
+                candidates.push(root.join("WeChat Files"));
+            }
+        }
+    }
+    // 3. 常見預設位置（Documents / OneDrive）
+    if let Some(p) = profile.as_deref() {
+        candidates.push(PathBuf::from(p).join("Documents").join("xwechat_files"));
+        candidates.push(PathBuf::from(p).join("Documents").join("WeChat Files"));
+    }
+    if let Some(od) = onedrive.as_deref() {
+        candidates.push(PathBuf::from(od).join("xwechat_files"));
+        candidates.push(PathBuf::from(od).join("Documents").join("xwechat_files"));
+        candidates.push(PathBuf::from(od).join("Documents").join("WeChat Files"));
+    }
+    for c in candidates {
+        if c.is_dir() {
+            return c;
+        }
+    }
+    if let Some(p) = profile {
+        return PathBuf::from(p).join("Documents").join("WeChat Files");
     }
     PathBuf::from("WeChat Files")
 }
@@ -601,5 +686,18 @@ mod tests {
         assert_eq!(mask_component("wechat", 0, "All Users"), "All Users");
         assert_eq!(mask_component("wechat", 1, "Msg"), "Msg");
         assert_eq!(mask_component("line", 0, "wxid_abc"), "wxid_***");
+    }
+    #[test]
+    fn wechat_ini_root_parsing() {
+        assert_eq!(
+            parse_wechat_ini_root("MyDocument:\r\n", Some(r"C:\Users\demo")),
+            Some(PathBuf::from(r"C:\Users\demo\Documents"))
+        );
+        assert_eq!(
+            parse_wechat_ini_root(r"D:\ChatData", None),
+            Some(PathBuf::from(r"D:\ChatData"))
+        );
+        assert_eq!(parse_wechat_ini_root("not-a-path", Some(r"C:\Users\demo")), None);
+        assert_eq!(parse_wechat_ini_root("", Some(r"C:\Users\demo")), None);
     }
 }

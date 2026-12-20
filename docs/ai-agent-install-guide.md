@@ -64,42 +64,15 @@ cargo --version
 > 若之後 v0.2 引入需要 native C/Windows SDK 的外部 crate，再改評估 `x86_64-pc-windows-msvc` + VS Build Tools。
 > 安裝後提醒：由於加了 `--no-modify-path`，後續新開的終端機若找不到 `cargo`，可呼叫 `"$env:USERPROFILE\.cargo\bin\cargo.exe"` 或手動把 `%USERPROFILE%\.cargo\bin` 加入使用者 PATH。
 
-### Step 4：自動偵測 LINE / WeChat 資料目錄（免使用者手動找）
+### Step 4：驗證自動偵測 LINE / WeChat 資料目錄（免使用者手動填）
 
-目前 v0.1 的 `default_wechat_dir()` 僅檢查 `%USERPROFILE%\Documents\WeChat Files`（舊版 WeChat 3.9 預設位置）。實機常見狀況是：
-- 裝了 **WeChat 4.x（`Weixin` / `xwechat`）**，資料夾名為 `xwechat_files`
-- 使用者開了 **OneDrive** 或曾搬移資料位置（實際根路徑寫在 Tencent 的 `.ini` 設定檔中）
+自本次更新起，`src/main.rs` 的 `default_wechat_dir()` **已內建自動偵測**，會依序尋找（無需手動填 `WECHAT_DATA_DIR`）：
+1. `%APPDATA%\Tencent\xwechat\config\*.ini` 指向的 `<root>\xwechat_files`（WeChat 4.x）
+2. `%APPDATA%\Tencent\WeChat\All Users\config\3ebffe94.ini` 指向的 `<root>\WeChat Files`（WeChat 3.9）
+3. `%USERPROFILE%\Documents\xwechat_files`、`%USERPROFILE%\Documents\WeChat Files`
+4. `%OneDrive%\xwechat_files`、`%OneDrive%\Documents\xwechat_files`、`%OneDrive%\Documents\WeChat Files`
 
-AI Agent 應自動依序探測（**只讀路徑指標，不讀任何訊息 DB**）：
-
-```powershell
-# 1. 檢查已安裝的 LINE / WeChat 版本（唯讀 Uninstall 登錄檔）
-Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
-                 "HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*",
-                 "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*" -ErrorAction SilentlyContinue |
-  Where-Object { $_.DisplayName -match "WeChat|微信|Weixin|LINE" } |
-  Select-Object DisplayName, DisplayVersion
-
-# 2. 探測 WeChat 4.x (xwechat) 實際儲存根目錄（從 %APPDATA%\Tencent\xwechat\config\*.ini）
-Get-ChildItem "$env:APPDATA\Tencent\xwechat\config" -Filter "*.ini" -ErrorAction SilentlyContinue | ForEach-Object {
-  $val = (Get-Content $_.FullName -Raw -ErrorAction SilentlyContinue).Trim()
-  if ($val -match "^[A-Za-z]:\\") {
-    $candidate = Join-Path $val "xwechat_files"
-    if (Test-Path $candidate) { Write-Output "WECHAT4_DIR_FOUND=True" }
-  }
-}
-
-# 3. 常見備選位置
-@("$env:USERPROFILE\Documents\xwechat_files",
-  "$env:USERPROFILE\Documents\WeChat Files",
-  "$env:OneDrive\xwechat_files",
-  "$env:OneDrive\Documents\WeChat Files") | ForEach-Object {
-  if ($_ -and (Test-Path $_)) { Write-Output "CANDIDATE_EXISTS=True" }
-}
-```
-
-- 偵測到後，由 AI Agent 直接更新**本機 `.env`** 的 `WECHAT_DATA_DIR=<偵測到的路徑>`（**不要**在對話中貼出含使用者帳號的完整路徑，只需回報「已自動偵測並寫入本機 `.env`」）。
-- 若發現資料夾位於 **OneDrive** 目錄內，順手提醒使用者：該平台資料庫可能已被 OneDrive 同步至雲端備份，請自行評估隱私設定。
+並且已內建排除 `login/` 與 `key_info.db`（絕不列出或讀取）。只有在非標準自訂位置仍抓不到時，才需要由 AI Agent 寫入本機 `.env` 的 `WECHAT_DATA_DIR`。
 
 ### Step 5：編譯、靜態檢查與單元測試
 
@@ -180,7 +153,7 @@ $content = Get-Content "outbox\inventory-latest.json" -Raw
 依照 SOP 在這台 Windows PC 幫我安裝並驗證 v0.1 POC 盤點版：
 1. 免管理員權限安裝 rustup (x86_64-pc-windows-gnu)。
 2. 保持 DRY_RUN=true、白名單空白、零 token。
-3. 自動偵測我的 LINE 與 WeChat（含 3.9、4.x xwechat_files、OneDrive）資料目錄並寫入本機 .env，不要叫我自己找。
+3. 保持 WECHAT_DATA_DIR 留空讓 daemon 自動偵測 WeChat（含 3.9、4.x xwechat_files、OneDrive）；只有自動偵測不到時才補寫進本機 .env。
 4. 跑完 cargo check、cargo clippy -- -D warnings、cargo test、cargo build --release 與 4 大驗收情境（含隱私檢查）。
 5. 回報結果時嚴禁貼出我的真實 Windows 帳號名、wxid_、或聊天室內容。
 ```
