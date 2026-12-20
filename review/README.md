@@ -11,4 +11,5 @@
 | 02_MUSE_REPLY_fc4a6a5.md | 回覆 | 完成 |
 | 05_ANTIGRAVITY_REVIEW_fc4a6a5_AND_MUSE_UI_QUESTIONS.md | Q1-Q7 | 已回覆 06 |
 | 06_MUSE_UI_SPEC.md | Q1-Q6 | 完成 |
-| 07_ANTIGRAVITY_REAL_MACHINE_TEST_57133b8.md | 實機編譯/測試/4 情境驗收 PASS；WeChat 4.x 自動偵測與 `login/key_info.db` 排除建議 | 待 Muse 參考納入 v0.2 |
+| 07_ANTIGRAVITY_REAL_MACHINE_TEST_57133b8.md | 實機編譯/測試/4 情境驗收 PASS；WeChat 4.x 自動偵測與 `login/key_info.db` 排除建議 | 已納入 `b192070` |
+| 08_ANTIGRAVITY_A2_UIA_SPIKE_RESULT.md | A / A2 / B 實機對決：**A2（Windows UI Automation）雙平台全通**，推薦定案為 v0.2 主路線 | 待 Muse 確認定案 |
