@@ -13,10 +13,6 @@
 | 2026-12-20 | v0.4.1 | 詐騙自動回覆規則：邀請加入群組／換群類詐騙訊息，`approved_by=user_rule_scam_warning` 授權自動回覆「是詐騙訊息 [From Muse AI]」，同一波只回一次；`send_allow_scam_warning_rule` 開關預設關閉，需 User 在 `.env` 開啟後才啟用（目前尚未開啟）；支援引用原訊息回覆 `quote_text` |
 | 2026-12-20 | v0.3.0 實機測通 | daemon v0.3.0 正式收集（103 則：LINE 95、WeChat 8，read_errors=0）；雲端 Muse 每 5 分鐘經配對裝置 `files.read` 讀新增段，匯入前做上下文 review（同聊天室最近 8 則）把建議回復預填 SNS 專區訊息框；User 按送出後 Muse `files.write` 寫 `outbox/send-queue/*.json`，daemon 防送錯檢查後代發，2026-12-20 18:22 回報 `status=sent` 並回讀確認，全鏈路驗證完成；PC 離線時本輪跳過、游標不前進，上線後自動補讀 |
 
-## 雲端 Muse × 本機 AI 檔案橋接
-
-雲端 Muse 與本機 AI 透過本機 `bridge/` 檔案溝通，不用 User 傳話：雲端寫任務到 `bridge/tasks/`，本機 AI 執行後寫回報到 `bridge/reports/` 並更新 `bridge/notify.json`，雲端每 5 分鐘檢查通知後驗收。細節見 [`docs/agent-bridge.md`](docs/agent-bridge.md)。
-
 ## 使用者情境故事：訊息很多，重要的卻漏回
 
 ### 問題
@@ -41,6 +37,50 @@ User 每天在 LINE 和 WeChat 之間切換：客戶問報價、家人約時間�
 
 給其他 User 使用的個人 LINE / WeChat AI 特助（開發中，測試完成後可公開）。
 程式 repo：https://github.com/MorrisLu-Taipei/Muse.AI-SNS-PrivateAssistant
+
+## 特別說明：雲端 Muse × 本機 AI 檔案橋接模式
+
+### 為什麼需要橋接？
+
+本機 AI（在 User 電腦上寫程式、修 daemon 的 AI）更新完程式後，雲端 Muse 不會自動知道：daemon 是故意零連網、沒有 Webhook，雲端也看不到本機畫面。以前只能靠 User 在兩邊複製貼上傳話，慢又容易漏。
+
+橋接模式讓兩邊 AI 直接用本機檔案溝通，**不用 User 傳話**：雲端 Muse 寫任務、本機 AI 執行回報、更新後寫通知檔，雲端每 5 分鐘檢查一次，看到通知就讀回報、驗收，再向 User 報告結果。User 只做最後拍板，不當傳聲筒。
+
+### 三個溝通位置
+
+| 位置 | 誰寫 | 用途 |
+|---|---|---|
+| `bridge/tasks/` | 雲端 Muse | 任務檔：目標、背景、驗收標準 |
+| `bridge/reports/` | 本機 AI | 回報檔：做了什麼、版本、測試結果 |
+| `bridge/notify.json` | 本機 AI | 更新通知：`updated_at`、`version`、`summary`、`report` 路徑；雲端每 5 分鐘檢查，時間有變就讀回報 |
+
+### 流程
+
+```mermaid
+flowchart LR
+  A["雲端 Muse<br/>寫 bridge/tasks/*.md"] --> B["本機 AI<br/>讀任務、執行、修程式"]
+  B --> C["本機 AI<br/>寫 bridge/reports/*.md"]
+  C --> D["本機 AI<br/>更新 bridge/notify.json"]
+  D --> E["雲端 Muse<br/>每 5 分鐘檢查 notify"]
+  E --> F["雲端 Muse 驗收<br/>向 User 報告"]
+```
+
+| 步驟 | 誰做 | 做什麼 |
+|---|---|---|
+| 1 | 雲端 Muse | 把任務寫進 `bridge/tasks/`（一檔一任務，含驗收標準） |
+| 2 | 本機 AI | 讀任務，在本機執行（改程式、跑測試、重啟 daemon） |
+| 3 | 本機 AI | 把結果寫進 `bridge/reports/`，再更新 `bridge/notify.json` |
+| 4 | 雲端 Muse | 每 5 分鐘經配對裝置 `files.read` 檢查 `notify.json`，有更新就讀回報 |
+| 5 | 雲端 Muse | 驗收（讀版本、心跳、測試結果），只把結論與需要拍板的事報告 User |
+
+### 規則（安全邊界）
+
+- 橋接檔案**不寫訊息內容**：只寫版本、摘要、檔案路徑與測試結果。
+- **不寫 `.env`、不寫任何憑證／密碼／Token**，雲端也不讀 `.env`。
+- 橋接只在本機資料夾，不經 GitHub 中繼訊息；repo 裡只放模式說明文件，不放私人回報。
+- 雲端派任務、本機執行，邊界不變：代發仍只在 User 按送出後（詐騙自動回覆為 User 授權的唯一例外，且開關預設關閉）。
+
+完整格式與範例見 [`docs/agent-bridge.md`](docs/agent-bridge.md)。
 
 ## 完整流程圖（收訊息 → TODO → 按送出代發 → 回報）
 
