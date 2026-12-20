@@ -28,6 +28,8 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod pii;
@@ -37,12 +39,30 @@ mod uia;
 mod web;
 
 const MAX_SEEN_IDS: usize = 50_000;
+const INVENTORY_INTERVAL_SECS: u64 = 3_600;
 const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+static STARTED_UNIX: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Default)]
+struct InventoryCache {
+    last_scan_unix: u64,
+    line_file_count: usize,
+    wechat_file_count: usize,
+    read_errors: usize,
+    truncated: bool,
+}
+
+static INV_CACHE: Mutex<Option<InventoryCache>> = Mutex::new(None);
 
 const MAX_FILES: usize = 10_000;
 // FileStorage: 一般 PC WeChat DB 在 Msg/，故跳過以省掃描；若 POC 實測特定版本 DB 在 FileStorage/ 再調整。
 // login: 明確排除 WeChat 4.x 登入／金鑰目錄（含 key_info.db），絕不列出或讀取。
-const SKIP_DIRS: [&str; 7] = ["Image", "Video", "Cache", "MsgAttach", "FileStorage", "Temp", "login"];
+// Sticker/Sticon/plugin/ChatEffect/resource: LINE 大量快取／元件目錄，非聊天 DB，跳過大幅降 CPU。
+const SKIP_DIRS: [&str; 12] = [
+    "Image", "Video", "Cache", "MsgAttach", "FileStorage", "Temp", "login",
+    "Sticker", "Sticon", "plugin", "ChatEffect", "resource",
+];
 
 #[derive(Debug)]
 struct Config {
@@ -67,6 +87,7 @@ struct Config {
     pii_mask_email: bool,
     send_enabled: bool,
     send_dry_run: bool,
+    send_allow_scam_warning_rule: bool,
     line_send_key: String,
     send_max_per_min: usize,
     send_chat_cooldown_sec: u64,
@@ -96,6 +117,7 @@ impl Default for Config {
             pii_mask_email: false,
             send_enabled: false,
             send_dry_run: true,
+            send_allow_scam_warning_rule: false,
             line_send_key: "enter".to_string(),
             send_max_per_min: 5,
             send_chat_cooldown_sec: 3,
@@ -219,6 +241,7 @@ fn parse_config(text: &str) -> Result<Config, String> {
             "PII_MASK_EMAIL" => cfg.pii_mask_email = parse_bool(value)?,
             "SEND_ENABLED" => cfg.send_enabled = parse_bool(value)?,
             "SEND_DRY_RUN" => cfg.send_dry_run = parse_bool(value)?,
+            "SEND_ALLOW_SCAM_WARNING_RULE" => cfg.send_allow_scam_warning_rule = parse_bool(value)?,
             "LINE_SEND_KEY" => {
                 let k = unquote(value).to_ascii_lowercase();
                 if k != "enter" && k != "ctrl_enter" {
@@ -645,51 +668,13 @@ fn run_once(
         PathBuf::from(&cfg.wechat_data_dir)
     };
 
-    let mut line_files = Vec::new();
-    let mut line_errors = 0usize;
-    let mut line_truncated = false;
-    inventory("line", &line_dir, &line_dir, &["edb"], &mut line_files, &mut line_errors, &mut line_truncated, 0);
-    let mut wechat_files = Vec::new();
-    let mut wechat_errors = 0usize;
-    let mut wechat_truncated = false;
-    inventory("wechat", &wechat_dir, &wechat_dir, &["db", "sqlite", "sqlite3"],
-        &mut wechat_files, &mut wechat_errors, &mut wechat_truncated, 0);
-    line_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-    wechat_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let started_unix = STARTED_UNIX.load(Ordering::SeqCst);
     let date_str = format_utc_date(now);
 
-    let render = |files: &[FileInfo]| -> String {
-        let mut buf = String::new();
-        for (i, f) in files.iter().enumerate() {
-            if i > 0 {
-                buf.push_str(",\n");
-            }
-            let _ = write!(buf, "    {{\"path\": \"{}\", \"size\": {}, \"modified_unix\": {}}}",
-                json_escape(&f.rel_path), f.size, f.modified_unix);
-        }
-        buf
-    };
-
-    // 報告不含本機完整路徑（避免外洩 Windows 帳號名），只記相對路徑。
-    let report = format!(
-        "{{\n  \"schema\": \"private-sns/inventory/v1\",\n  \"generated_unix\": {now},\n  \"dry_run\": {},\n  \"line\": {{\"whitelist_count\": {}, \"read_errors\": {}, \"truncated\": {}, \"files\": [\n{}\n  ]}},\n  \"wechat\": {{\"whitelist_count\": {}, \"read_errors\": {}, \"truncated\": {}, \"files\": [\n{}\n  ]}},\n  \"note\": \"POC inventory only: relative paths, no message content was read.\"\n}}\n",
-        cfg.dry_run,
-        cfg.line_whitelist.len(),
-        line_errors,
-        line_truncated,
-        render(&line_files),
-        cfg.wechat_whitelist.len(),
-        wechat_errors,
-        wechat_truncated,
-        render(&wechat_files),
-    );
-
-    // R4: 盤點是狀態檔不是事件，正式模式寫 inbox/status/，不混 inbox/events/。
     let status_dir = if cfg.dry_run {
         PathBuf::from("outbox")
     } else {
@@ -702,7 +687,71 @@ fn run_once(
     };
     fs::create_dir_all(&status_dir).map_err(|e| format!("無法建立 {}: {e}", status_dir.display()))?;
     let out_path = status_dir.join("inventory-latest.json");
-    let written = write_atomic(&out_path, &report)?;
+
+    // 效能優化：磁碟 .edb/.db 盤點改為啟動時 + 每 1 小時跑一次，避免每 15 秒掃描上萬快取檔
+    let cached_inv = INV_CACHE.lock().ok().and_then(|g| g.clone());
+    let need_inv_scan = cached_inv
+        .as_ref()
+        .map(|c| now.saturating_sub(c.last_scan_unix) >= INVENTORY_INTERVAL_SECS)
+        .unwrap_or(true);
+
+    let (line_file_count, wechat_file_count, inv_read_errors, inv_truncated, inv_msg) = if need_inv_scan {
+        let mut line_files = Vec::new();
+        let mut line_errors = 0usize;
+        let mut line_truncated = false;
+        inventory("line", &line_dir, &line_dir, &["edb"], &mut line_files, &mut line_errors, &mut line_truncated, 0);
+        let mut wechat_files = Vec::new();
+        let mut wechat_errors = 0usize;
+        let mut wechat_truncated = false;
+        inventory("wechat", &wechat_dir, &wechat_dir, &["db", "sqlite", "sqlite3"],
+            &mut wechat_files, &mut wechat_errors, &mut wechat_truncated, 0);
+        line_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        wechat_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+        let render = |files: &[FileInfo]| -> String {
+            let mut buf = String::new();
+            for (i, f) in files.iter().enumerate() {
+                if i > 0 {
+                    buf.push_str(",\n");
+                }
+                let _ = write!(buf, "    {{\"path\": \"{}\", \"size\": {}, \"modified_unix\": {}}}",
+                    json_escape(&f.rel_path), f.size, f.modified_unix);
+            }
+            buf
+        };
+        let report = format!(
+            "{{\n  \"schema\": \"private-sns/inventory/v1\",\n  \"generated_unix\": {now},\n  \"dry_run\": {},\n  \"line\": {{\"whitelist_count\": {}, \"read_errors\": {}, \"truncated\": {}, \"files\": [\n{}\n  ]}},\n  \"wechat\": {{\"whitelist_count\": {}, \"read_errors\": {}, \"truncated\": {}, \"files\": [\n{}\n  ]}},\n  \"note\": \"POC inventory only: relative paths, no message content was read.\"\n}}\n",
+            cfg.dry_run,
+            cfg.line_whitelist.len(),
+            line_errors,
+            line_truncated,
+            render(&line_files),
+            cfg.wechat_whitelist.len(),
+            wechat_errors,
+            wechat_truncated,
+            render(&wechat_files),
+        );
+        let written = write_atomic(&out_path, &report)?;
+        let c = InventoryCache {
+            last_scan_unix: now,
+            line_file_count: line_files.len(),
+            wechat_file_count: wechat_files.len(),
+            read_errors: line_errors + wechat_errors,
+            truncated: line_truncated || wechat_truncated,
+        };
+        if let Ok(mut g) = INV_CACHE.lock() {
+            *g = Some(c.clone());
+        }
+        let msg = if written {
+            format!("盤點報告已寫入: {}", out_path.display())
+        } else {
+            format!("盤點無變化，未重寫: {}", out_path.display())
+        };
+        (c.line_file_count, c.wechat_file_count, c.read_errors, c.truncated, msg)
+    } else {
+        let c = cached_inv.unwrap_or_default();
+        (c.line_file_count, c.wechat_file_count, c.read_errors, c.truncated, "磁碟盤點沿用快取（每小時更新一次）".to_string())
+    };
 
     // A2: Windows UI Automation 唯讀收集（僅白名單；先過 PII Guardrail 遮罩才落地）
     let pii_policy = pii::PiiPolicy {
@@ -771,6 +820,7 @@ fn run_once(
     let send_cfg = sender::SendConfig {
         enabled: cfg.send_enabled,
         dry_run: cfg.send_dry_run,
+        allow_scam_warning_rule: cfg.send_allow_scam_warning_rule,
         line_send_key: cfg.line_send_key.clone(),
         max_per_min: cfg.send_max_per_min,
         chat_cooldown_sec: cfg.send_chat_cooldown_sec,
@@ -797,12 +847,12 @@ fn run_once(
     );
     let cleaned_send_logs =
         sender::cleanup_expired_send_logs(&send_log_dir, cfg.retention_days, now);
-    let total_read_errors = line_errors + wechat_errors + uia_errors;
-    let any_truncated = line_truncated || wechat_truncated;
+    let total_read_errors = inv_read_errors + uia_errors;
+    let any_truncated = inv_truncated;
 
     // 輸出非機密設定與健康狀態摘要 config-summary.json，供 Muse SNS 專區唯讀顯示（不碰 .env）。
     let summary = format!(
-        "{{\n  \"schema\": \"private-sns/config-summary/v1\",\n  \"daemon_version\": \"{DAEMON_VERSION}\",\n  \"last_run_unix\": {now},\n  \"dry_run\": {},\n  \"read_interval_sec\": {},\n  \"muse_analyze_interval_sec\": {},\n  \"retention_days\": {},\n  \"line_whitelist_count\": {},\n  \"wechat_whitelist_count\": {},\n  \"blacklist_count\": {},\n  \"pii_guardrail_enabled\": {},\n  \"pii_mask_otp\": {},\n  \"pii_mask_secrets\": {},\n  \"pii_mask_id\": {},\n  \"pii_mask_card\": {},\n  \"pii_mask_phone\": {},\n  \"pii_mask_email\": {},\n  \"send_enabled\": {},\n  \"send_dry_run\": {},\n  \"send_paused\": {send_paused},\n  \"send_processed_last_run\": {send_processed},\n  \"send_unknown_last_run\": {send_unknown},\n  \"line_file_count\": {},\n  \"wechat_file_count\": {},\n  \"read_errors\": {total_read_errors},\n  \"uia_errors\": {uia_errors},\n  \"truncated\": {any_truncated},\n  \"events_written_last_run\": {},\n  \"events_seen_total\": {},\n  \"pii_redacted_count\": {pii_redacted_count},\n  \"cleaned_expired_files\": {}\n}}\n",
+        "{{\n  \"schema\": \"private-sns/config-summary/v1\",\n  \"daemon_version\": \"{DAEMON_VERSION}\",\n  \"started_unix\": {started_unix},\n  \"last_run_unix\": {now},\n  \"dry_run\": {},\n  \"read_interval_sec\": {},\n  \"muse_analyze_interval_sec\": {},\n  \"retention_days\": {},\n  \"line_whitelist_count\": {},\n  \"wechat_whitelist_count\": {},\n  \"blacklist_count\": {},\n  \"pii_guardrail_enabled\": {},\n  \"pii_mask_otp\": {},\n  \"pii_mask_secrets\": {},\n  \"pii_mask_id\": {},\n  \"pii_mask_card\": {},\n  \"pii_mask_phone\": {},\n  \"pii_mask_email\": {},\n  \"send_enabled\": {},\n  \"send_dry_run\": {},\n  \"send_allow_scam_warning_rule\": {},\n  \"send_paused\": {send_paused},\n  \"send_processed_last_run\": {send_processed},\n  \"send_unknown_last_run\": {send_unknown},\n  \"line_file_count\": {line_file_count},\n  \"wechat_file_count\": {wechat_file_count},\n  \"read_errors\": {total_read_errors},\n  \"uia_errors\": {uia_errors},\n  \"truncated\": {any_truncated},\n  \"events_written_last_run\": {},\n  \"events_seen_total\": {},\n  \"pii_redacted_count\": {pii_redacted_count},\n  \"cleaned_expired_files\": {}\n}}\n",
         cfg.dry_run,
         cfg.read_interval_secs,
         cfg.muse_analyze_interval_secs,
@@ -819,8 +869,7 @@ fn run_once(
         cfg.pii_mask_email,
         cfg.send_enabled,
         cfg.send_dry_run,
-        line_files.len(),
-        wechat_files.len(),
+        cfg.send_allow_scam_warning_rule,
         new_lines.len(),
         seen_order.len(),
         cleaned_files + cleaned_send_logs,
@@ -828,12 +877,7 @@ fn run_once(
     let summary_path = status_dir.join("config-summary.json");
     let _ = write_atomic_inner(&summary_path, &summary, false)?;
 
-    println!("LINE 資料檔 .edb {} 個（讀取錯誤 {}）", line_files.len(), line_errors);
-    println!(
-        "WeChat 資料檔 db {} 個（讀取錯誤 {}）",
-        wechat_files.len(),
-        wechat_errors
-    );
+    println!("資料檔 LINE .edb {line_file_count} 個 / WeChat db {wechat_file_count} 個（讀取錯誤 {inv_read_errors}）");
     println!(
         "A2 UIA 收集: 掃得白名單項目 {} 則、新增寫入 {} 則（PII 遮罩 {} 則、UIA 錯誤 {}、過期清理 {} 檔）",
         raw_events.len(),
@@ -852,11 +896,7 @@ fn run_once(
         cfg.read_interval_secs,
         cfg.dry_run
     );
-    if written {
-        println!("盤點報告已寫入: {}", out_path.display());
-    } else {
-        println!("盤點無變化，未重寫: {}", out_path.display());
-    }
+    println!("{inv_msg}");
     println!("狀態摘要已更新: {}", summary_path.display());
     if cfg.line_whitelist.is_empty() && cfg.wechat_whitelist.is_empty() {
         println!("提醒: 白名單是空的，目前不會收集任何聊天室。先填一個測試聊天室做 POC。");
@@ -919,6 +959,13 @@ fn main() -> ExitCode {
         }
     };
 
+    // 記錄啟動時間戳（供 Muse 判斷 daemon 重啟／剛上線）
+    let boot_now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    STARTED_UNIX.store(boot_now, Ordering::SeqCst);
+
     // S3: DRY_RUN=false 且 INBOX_DIR 不存在是設定錯誤，啟動即 fail-closed，不進重試迴圈。
     if !cfg.dry_run && !Path::new(&cfg.inbox_dir).is_dir() {
         eprintln!("設定錯誤: INBOX_DIR 不存在或不是目錄: {}（請先建立並確認路徑）", cfg.inbox_dir);
@@ -958,7 +1005,7 @@ fn main() -> ExitCode {
         if once {
             return ExitCode::SUCCESS;
         }
-        std::thread::sleep(Duration::from_secs(cfg.read_interval_secs.max(30)));
+        std::thread::sleep(Duration::from_secs(cfg.read_interval_secs.max(10)));
     }
 }
 

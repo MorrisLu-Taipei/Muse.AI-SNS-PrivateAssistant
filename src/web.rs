@@ -108,7 +108,7 @@ fn handle_conn(mut stream: TcpStream, paths: &UiPaths, port: u16) -> std::io::Re
         return send_resp(&mut stream, "403 Forbidden", "text/plain; charset=utf-8", b"forbidden host");
     }
 
-    // Origin check for POST (anti-CSRF)
+    // Origin & Content-Type check for POST (anti-CSRF)
     if method == "POST" {
         if let Some(origin) = headers.get("origin") {
             let ol = origin.to_ascii_lowercase();
@@ -120,6 +120,18 @@ fn handle_conn(mut stream: TcpStream, paths: &UiPaths, port: u16) -> std::io::Re
                     b"forbidden origin",
                 );
             }
+        }
+        let ct_ok = headers
+            .get("content-type")
+            .map(|v| v.to_ascii_lowercase().starts_with("application/json"))
+            == Some(true);
+        if !ct_ok {
+            return send_resp(
+                &mut stream,
+                "415 Unsupported Media Type",
+                "text/plain; charset=utf-8",
+                b"expected application/json",
+            );
         }
     }
 

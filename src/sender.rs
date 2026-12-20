@@ -25,6 +25,7 @@ const MAX_TEXT_CHARS: usize = 2_000;
 pub struct SendConfig {
     pub enabled: bool,
     pub dry_run: bool,
+    pub allow_scam_warning_rule: bool,
     pub line_send_key: String, // "enter" | "ctrl_enter"
     pub max_per_min: usize,    // clamped 1..=5
     pub chat_cooldown_sec: u64, // clamped >= 3
@@ -35,6 +36,7 @@ impl Default for SendConfig {
         Self {
             enabled: false,
             dry_run: true,
+            allow_scam_warning_rule: false,
             line_send_key: "enter".to_string(),
             max_per_min: 5,
             chat_cooldown_sec: 3,
@@ -82,7 +84,9 @@ pub struct SendCommand {
     pub chat_name: String,
     pub text: String,
     pub text_sha256: String,
+    pub approved_by: String,
     pub approved_at: String,
+    pub quote_text: Option<String>,
     #[allow(dead_code)]
     pub expires_at: String,
 }
@@ -225,26 +229,36 @@ pub fn parse_rfc3339_unix(s: &str) -> Option<i64> {
     Some(days * 86_400 + hh * 3600 + mm * 60 + ss - offset_secs)
 }
 
-/// Strict fail-closed validation of a send command against review/11 rules.
+/// Strict fail-closed validation supporting both `send-command/v1` and `send-request/v1`.
 pub fn validate_command(
     raw_json: &str,
     now_unix: u64,
     line_whitelist: &[String],
     wechat_whitelist: &[String],
     blacklist: &[String],
+    allow_scam_warning_rule: bool,
 ) -> Result<SendCommand, (Option<String>, RejectReason)> {
-    let command_id = extract_json_str(raw_json, "command_id");
+    // Support both command_id (send-command/v1) and id (send-request/v1)
+    let command_id = extract_json_str(raw_json, "command_id")
+        .or_else(|| extract_json_str(raw_json, "id"));
     let schema = extract_json_str(raw_json, "schema").unwrap_or_default();
-    if schema != "private-sns/send-command/v1" {
-        return Err((command_id, RejectReason::Invalid("schema 不符")));
+    if schema != "private-sns/send-command/v1" && schema != "private-sns/send-request/v1" {
+        return Err((command_id, RejectReason::Invalid("schema 不符（僅接受 send-command/v1 或 send-request/v1）")));
     }
     let cid = match command_id.clone() {
         Some(c) if is_safe_id(&c) => c,
-        _ => return Err((None, RejectReason::Invalid("command_id 不合法"))),
+        _ => return Err((None, RejectReason::Invalid("command_id / id 不合法"))),
     };
     let approved_by = extract_json_str(raw_json, "approved_by").unwrap_or_default();
-    if approved_by != "user_click" {
-        return Err((Some(cid), RejectReason::Invalid("approved_by 必須為 user_click")));
+    let approved_ok = approved_by == "user_click"
+        || (allow_scam_warning_rule && approved_by == "user_rule_scam_warning");
+    if !approved_ok {
+        let msg = if approved_by == "user_rule_scam_warning" {
+            "user_rule_scam_warning 未開啟（需設 SEND_ALLOW_SCAM_WARNING_RULE=true）"
+        } else {
+            "approved_by 必須為 user_click（或已授權之 user_rule_scam_warning）"
+        };
+        return Err((Some(cid), RejectReason::Invalid(msg)));
     }
     let platform = extract_json_str(raw_json, "platform").unwrap_or_default();
     if platform != "line" && platform != "wechat" {
@@ -281,7 +295,13 @@ pub fn validate_command(
     if (now_unix as i64) > exp_unix {
         return Err((Some(cid), RejectReason::Expired));
     }
-    let approved_at = extract_json_str(raw_json, "approved_at").unwrap_or_default();
+    // Support both approved_at (send-command/v1) and created_at (send-request/v1)
+    let approved_at = extract_json_str(raw_json, "approved_at")
+        .or_else(|| extract_json_str(raw_json, "created_at"))
+        .unwrap_or_default();
+    let quote_text = extract_json_str(raw_json, "quote_text")
+        .map(|q| q.trim().to_string())
+        .filter(|q| !q.is_empty());
     Ok(SendCommand {
         command_id: cid,
         platform,
@@ -289,7 +309,9 @@ pub fn validate_command(
         chat_name: matched_name,
         text,
         text_sha256: actual_hash,
+        approved_by,
         approved_at,
+        quote_text,
         expires_at,
     })
 }
@@ -300,6 +322,7 @@ fn write_send_log(
     command_id: &str,
     platform: &str,
     chat_id: &str,
+    approved_by: &str,
     approved_at: &str,
     text_sha256: &str,
     text_len: usize,
@@ -315,10 +338,11 @@ fn write_send_log(
     };
     let path = log_dir.join(format!("{safe_id}.json"));
     let json = format!(
-        "{{\n  \"schema\": \"private-sns/send-log/v1\",\n  \"command_id\": \"{}\",\n  \"platform\": \"{}\",\n  \"chat_id\": \"{}\",\n  \"approved_at\": \"{}\",\n  \"processed_at_unix\": {now_unix},\n  \"status\": \"{}\",\n  \"reason\": \"{}\",\n  \"text_sha256\": \"{}\",\n  \"text_len\": {text_len}\n}}\n",
+        "{{\n  \"schema\": \"private-sns/send-log/v1\",\n  \"command_id\": \"{}\",\n  \"platform\": \"{}\",\n  \"chat_id\": \"{}\",\n  \"approved_by\": \"{}\",\n  \"approved_at\": \"{}\",\n  \"processed_at_unix\": {now_unix},\n  \"status\": \"{}\",\n  \"reason\": \"{}\",\n  \"text_sha256\": \"{}\",\n  \"text_len\": {text_len}\n}}\n",
         crate::json_escape(command_id),
         crate::json_escape(platform),
         crate::json_escape(chat_id),
+        crate::json_escape(approved_by),
         crate::json_escape(approved_at),
         crate::json_escape(status),
         crate::json_escape(reason),
@@ -371,23 +395,40 @@ pub fn process_send_queue(
             .map(|d| d.as_secs())
             .unwrap_or(0);
 
-        // Idempotency check BEFORE executing anything
-        if let Some(cid) = extract_json_str(&raw, "command_id") {
-            if is_safe_id(&cid) && log_dir.join(format!("{cid}.json")).exists() {
+        let file_stem = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| is_safe_id(s))
+            .map(|s| s.to_string());
+
+        // Idempotency check BEFORE executing anything (checks command_id, id, or filename stem)
+        let id_hint = extract_json_str(&raw, "command_id")
+            .or_else(|| extract_json_str(&raw, "id"))
+            .or_else(|| file_stem.clone());
+        if let Some(ref cid) = id_hint {
+            if is_safe_id(cid) && log_dir.join(format!("{cid}.json")).exists() {
                 continue;
             }
         }
 
-        let cmd = match validate_command(&raw, now, line_whitelist, wechat_whitelist, blacklist) {
+        let cmd = match validate_command(
+            &raw,
+            now,
+            line_whitelist,
+            wechat_whitelist,
+            blacklist,
+            send_cfg.allow_scam_warning_rule,
+        ) {
             Ok(c) => c,
             Err((maybe_id, reason)) => {
                 let (st, msg) = match reason {
                     RejectReason::Expired => ("expired", "指令已超過 expires_at"),
                     RejectReason::Invalid(m) => ("aborted", m),
                 };
-                if let Some(cid) = maybe_id {
-                    let _ = write_send_log(log_dir, &cid, "", "", "", "", 0, st, msg, now);
-                }
+                // Never silently drop a rejected command: fall back to safe filename stem!
+                let log_id = maybe_id.or(file_stem).unwrap_or_else(|| format!("unknown-{now}"));
+                let _ = write_send_log(log_dir, &log_id, "", "", "", "", "", 0, st, msg, now);
+                eprintln!("警告: 代發指令 {log_id} 被拒絕（{st}）: {msg}");
                 processed += 1;
                 continue;
             }
@@ -400,6 +441,7 @@ pub fn process_send_queue(
                 &cmd.command_id,
                 &cmd.platform,
                 &cmd.chat_id,
+                &cmd.approved_by,
                 &cmd.approved_at,
                 &cmd.text_sha256,
                 cmd.text.chars().count(),
@@ -432,6 +474,7 @@ pub fn process_send_queue(
             &cmd.command_id,
             &cmd.platform,
             &cmd.chat_id,
+            &cmd.approved_by,
             &cmd.approved_at,
             &cmd.text_sha256,
             cmd.text.chars().count(),
@@ -849,6 +892,112 @@ fn execute_live_send(cmd: &SendCommand, line_send_key: &str) -> (&'static str, S
         let _ = input.SetFocus();
         std::thread::sleep(std::time::Duration::from_millis(180));
 
+        // Optional quote_text: trigger native Reply UI before pasting text (fail-closed!)
+        if let Some(ref qt) = cmd.quote_text {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{
+                MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN,
+                MOUSEEVENTF_RIGHTUP, MOUSEINPUT, INPUT_MOUSE,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, SetCursorPos};
+            use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+
+            unsafe fn click_mouse(x: i32, y: i32, right: bool) {
+                let _ = SetCursorPos(x, y);
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                let (down, up) = if right {
+                    (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+                } else {
+                    (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+                };
+                let inputs = [
+                    INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: down, time: 0, dwExtraInfo: 0 },
+                        },
+                    },
+                    INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: up, time: 0, dwExtraInfo: 0 },
+                        },
+                    },
+                ];
+                let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            }
+
+            let mut quote_rects: Vec<RECT> = Vec::new();
+            for i in 0..len {
+                let Ok(el) = arr.GetElement(i) else { continue; };
+                let ct = el.CurrentControlType().map(|c| c.0 as u32).unwrap_or(0);
+                if (cmd.platform == "line" && ct == 50020)
+                    || (cmd.platform == "wechat" && ct == 50020)
+                {
+                    let nm = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                    if nm.contains(qt.as_str()) {
+                        if let Ok(r) = el.CurrentBoundingRectangle() {
+                            if r.right > r.left && r.bottom > r.top {
+                                quote_rects.push(r);
+                            }
+                        }
+                    }
+                }
+            }
+            if quote_rects.is_empty() {
+                if did_init { CoUninitialize(); }
+                return ("aborted", "quote_text 找不到可見的目標訊息，中止（不誤發無引用回覆）".to_string());
+            }
+            // Pick the newest (bottom-most) matching visible message if multiple appear
+            quote_rects.sort_by_key(|r| r.bottom);
+            let target_r = *quote_rects.last().unwrap();
+            let cx = (target_r.left + target_r.right) / 2;
+            let cy = (target_r.top + target_r.bottom) / 2;
+            click_mouse(cx, cy, true);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+
+            // Search visible top-level windows for Reply menu item ("回覆" / "Reply")
+            struct MenuCtx { hwnds: Vec<HWND> }
+            unsafe extern "system" fn enum_menu_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                let ctx = &mut *(lparam.0 as *mut MenuCtx);
+                if windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool() {
+                    ctx.hwnds.push(hwnd);
+                }
+                BOOL(1)
+            }
+            let mut mctx = MenuCtx { hwnds: Vec::new() };
+            let _ = EnumWindows(Some(enum_menu_proc), LPARAM(&mut mctx as *mut MenuCtx as isize));
+            let mut clicked_reply = false;
+            'outer: for mh in mctx.hwnds.into_iter().take(20) {
+                let Ok(mel) = automation.ElementFromHandle(mh) else { continue; };
+                let Ok(marr) = mel.FindAll(TreeScope_Descendants, &true_cond) else { continue; };
+                let mn = marr.Length().unwrap_or(0).min(80);
+                for j in 0..mn {
+                    let Ok(item) = marr.GetElement(j) else { continue; };
+                    let ct = item.CurrentControlType().map(|c| c.0 as u32).unwrap_or(0);
+                    if ct == 50011 || ct == 50000 {
+                        let nm = item.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                        let nt = nm.trim();
+                        if nt == "回覆" || nt == "引用" || nt.eq_ignore_ascii_case("Reply") || nt.eq_ignore_ascii_case("Quote") {
+                            if let Ok(mr) = item.CurrentBoundingRectangle() {
+                                if mr.right > mr.left && mr.bottom > mr.top {
+                                    click_mouse((mr.left + mr.right) / 2, (mr.top + mr.bottom) / 2, false);
+                                    clicked_reply = true;
+                                    break 'outer;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !clicked_reply {
+                if did_init { CoUninitialize(); }
+                return ("aborted", "找不到右鍵選單「回覆/引用」項目，中止（不誤發無引用回覆）".to_string());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let _ = input.SetFocus();
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+
         // Fill using verified per-platform recipe (review/12)
         if cmd.platform == "wechat" {
             if vp.SetValue(&BSTR::from(cmd.text.as_str())).is_err() {
@@ -999,29 +1148,44 @@ mod tests {
 
         // Happy path
         let ok = make_valid_json("AI 測試", "user_click", "2026-12-20T17:10:00+08:00");
-        assert!(validate_command(&ok, now, &wl, &[], &[]).is_ok());
+        assert!(validate_command(&ok, now, &wl, &[], &[], false).is_ok());
 
         // Non user_click rejected
         let auto = make_valid_json("AI 測試", "ai_auto", "2026-12-20T17:10:00+08:00");
         assert!(matches!(
-            validate_command(&auto, now, &wl, &[], &[]),
+            validate_command(&auto, now, &wl, &[], &[], false),
             Err((_, RejectReason::Invalid(_)))
         ));
+
+        // user_rule_scam_warning only allowed when opt-in flag is true
+        let scam = make_valid_json("是詐騙訊息", "user_rule_scam_warning", "2026-12-20T17:10:00+08:00");
+        assert!(validate_command(&scam, now, &wl, &[], &[], false).is_err());
+        assert!(validate_command(&scam, now, &wl, &[], &[], true).is_ok());
+
+        // send-request/v1 compatibility (id + created_at + quote_text)
+        let req_text = "是詐騙訊息 [From Muse AI]";
+        let req_hash = sha256_hex(req_text.as_bytes());
+        let req = format!(
+            r#"{{"schema":"private-sns/send-request/v1","id":"req-001","platform":"line","chat_name":"DemoGroup","quote_text":"可疑連結","text":"{req_text}","text_sha256":"{req_hash}","approved_by":"user_rule_scam_warning","created_at":"2026-12-20T17:04:00+08:00","expires_at":"2026-12-20T17:10:00+08:00"}}"#
+        );
+        let parsed = validate_command(&req, now, &wl, &[], &[], true).unwrap();
+        assert_eq!(parsed.command_id, "req-001");
+        assert_eq!(parsed.quote_text.as_deref(), Some("可疑連結"));
 
         // Expired rejected
         let exp = make_valid_json("AI 測試", "user_click", "2026-12-20T17:00:00+08:00");
         assert!(matches!(
-            validate_command(&exp, now, &wl, &[], &[]),
+            validate_command(&exp, now, &wl, &[], &[], false),
             Err((_, RejectReason::Expired))
         ));
 
         // Tampered sha256 rejected
         let bad_hash = ok.replace(&sha256_hex("AI 測試".as_bytes()), &"0".repeat(64));
-        assert!(validate_command(&bad_hash, now, &wl, &[], &[]).is_err());
+        assert!(validate_command(&bad_hash, now, &wl, &[], &[], false).is_err());
 
         // Blacklist always wins
         let bl = vec!["DemoGroup".to_string()];
-        assert!(validate_command(&ok, now, &wl, &[], &bl).is_err());
+        assert!(validate_command(&ok, now, &wl, &[], &bl, false).is_err());
     }
 
     #[test]

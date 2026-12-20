@@ -263,7 +263,7 @@ pub fn run_tray(
     let worker_running = Arc::clone(&running);
     let worker_send_paused = Arc::clone(&send_paused);
     let worker_quit = Arc::clone(&quit);
-    let interval = cfg.read_interval_secs.max(30);
+    let interval = cfg.read_interval_secs.max(10);
 
     let worker = std::thread::spawn(move || {
         let mut backoff = 30u64;
