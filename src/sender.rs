@@ -957,6 +957,231 @@ fn locate_target_input(
 }
 
 #[cfg(windows)]
+fn show_countdown_popup(platform: &str, chat_name: &str) {
+    use std::sync::Once;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW,
+        EndPaint, FillRect, InvalidateRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn,
+        UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+        DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FF_SWISS,
+        OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetSystemMetrics,
+        GetWindowLongPtrW, PeekMessageW, RegisterClassW, SetWindowLongPtrW, ShowWindow,
+        TranslateMessage, CREATESTRUCTW, GWLP_USERDATA, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
+        SW_SHOWNOACTIVATE, WM_NCCREATE, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    };
+
+    const POPUP_W: i32 = 660;
+    const POPUP_H: i32 = 200;
+    const CLR_BG: COLORREF = COLORREF(0x0026_1B16);      // #161B26 deep dark
+    const CLR_BORDER: COLORREF = COLORREF(0x0055_4133);  // #334155 subtle border
+    const CLR_TRACK: COLORREF = COLORREF(0x003B_291E);   // #1E293B progress track
+    const CLR_GOLD: COLORREF = COLORREF(0x0023_A6F5);    // #F5A623 TigerAI gold
+    const CLR_WHITE: COLORREF = COLORREF(0x00FF_FFFF);   // #FFFFFF
+    const CLR_LIGHT: COLORREF = COLORREF(0x00F0_E8E2);   // #E2E8F0
+    const CLR_MUTED: COLORREF = COLORREF(0x00B8_A394);   // #94A3B8
+
+    struct PopupState {
+        title: String,
+        target: String,
+        tip: String,
+        sec: u32,
+        tick: u32, // 0..60 (3s * 20 frames) for smooth bottom progress bar
+    }
+
+    unsafe fn make_font(height_px: i32, weight: i32) -> windows::Win32::Graphics::Gdi::HFONT {
+        CreateFontW(
+            -height_px,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            OUT_DEFAULT_PRECIS.0 as u32,
+            CLIP_DEFAULT_PRECIS.0 as u32,
+            CLEARTYPE_QUALITY.0 as u32,
+            (DEFAULT_PITCH.0 | FF_SWISS.0) as u32,
+            w!("Microsoft JhengHei UI"),
+        )
+    }
+
+    unsafe extern "system" fn popup_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_NCCREATE => {
+                let cs = &*(lparam.0 as *const CREATESTRUCTW);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const PopupState;
+
+                let bg_brush = CreateSolidBrush(CLR_BG);
+                let border_brush = CreateSolidBrush(CLR_BORDER);
+                let gold_brush = CreateSolidBrush(CLR_GOLD);
+                let track_brush = CreateSolidBrush(CLR_TRACK);
+
+                // Subtle 2px outer frame then dark interior fill
+                let full_r = RECT { left: 0, top: 0, right: POPUP_W, bottom: POPUP_H };
+                FillRect(hdc, &full_r, border_brush);
+                let inner_r = RECT { left: 2, top: 2, right: POPUP_W - 2, bottom: POPUP_H - 2 };
+                FillRect(hdc, &inner_r, bg_brush);
+
+                // Top 6px TigerAI Gold accent bar
+                let top_bar = RECT { left: 2, top: 2, right: POPUP_W - 2, bottom: 8 };
+                FillRect(hdc, &top_bar, gold_brush);
+
+                if !ptr.is_null() {
+                    let st = &*ptr;
+                    SetBkMode(hdc, TRANSPARENT);
+
+                    let f_title = make_font(22, 700);
+                    let f_count = make_font(28, 700);
+                    let f_target = make_font(17, 600);
+                    let f_tip = make_font(14, 400);
+
+                    let old_f = SelectObject(hdc, f_title);
+                    SetTextColor(hdc, CLR_WHITE);
+                    let mut r_title = RECT { left: 24, top: 24, right: POPUP_W - 24, bottom: 56 };
+                    let mut wt: Vec<u16> = st.title.encode_utf16().collect();
+                    DrawTextW(hdc, &mut wt, &mut r_title, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+                    SelectObject(hdc, f_count);
+                    SetTextColor(hdc, CLR_GOLD);
+                    let count_str = format!("{} 秒後自動執行 — 請先放開滑鼠與鍵盤", st.sec);
+                    let mut r_count = RECT { left: 24, top: 60, right: POPUP_W - 24, bottom: 102 };
+                    let mut wc: Vec<u16> = count_str.encode_utf16().collect();
+                    DrawTextW(hdc, &mut wc, &mut r_count, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+
+                    SelectObject(hdc, f_target);
+                    SetTextColor(hdc, CLR_LIGHT);
+                    let mut r_tgt = RECT { left: 28, top: 108, right: POPUP_W - 28, bottom: 136 };
+                    let mut wtg: Vec<u16> = st.target.encode_utf16().collect();
+                    DrawTextW(hdc, &mut wtg, &mut r_tgt, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+                    SelectObject(hdc, f_tip);
+                    SetTextColor(hdc, CLR_MUTED);
+                    let mut r_tip = RECT { left: 24, top: 140, right: POPUP_W - 24, bottom: 168 };
+                    let mut wtp: Vec<u16> = st.tip.encode_utf16().collect();
+                    DrawTextW(hdc, &mut wtp, &mut r_tip, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+
+                    SelectObject(hdc, old_f);
+                    let _ = DeleteObject(f_title);
+                    let _ = DeleteObject(f_count);
+                    let _ = DeleteObject(f_target);
+                    let _ = DeleteObject(f_tip);
+
+                    // Bottom countdown progress bar
+                    let bar_left = 24;
+                    let bar_right = POPUP_W - 24;
+                    let bar_w = bar_right - bar_left;
+                    let r_track = RECT { left: bar_left, top: POPUP_H - 16, right: bar_right, bottom: POPUP_H - 10 };
+                    FillRect(hdc, &r_track, track_brush);
+                    let remain = 60u32.saturating_sub(st.tick);
+                    let fill_w = (bar_w as u64 * remain as u64 / 60u64) as i32;
+                    if fill_w > 0 {
+                        let r_fill = RECT { left: bar_left, top: POPUP_H - 16, right: bar_left + fill_w, bottom: POPUP_H - 10 };
+                        FillRect(hdc, &r_fill, gold_brush);
+                    }
+                }
+
+                let _ = DeleteObject(bg_brush);
+                let _ = DeleteObject(border_brush);
+                let _ = DeleteObject(gold_brush);
+                let _ = DeleteObject(track_brush);
+                let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    static REG: Once = Once::new();
+    let cls_name = w!("MuseCountdownPopupCls");
+    REG.call_once(|| unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(popup_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: cls_name,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+    });
+
+    let plat_label = if platform == "wechat" { "WeChat" } else { "LINE" };
+    let tip = if platform == "wechat" {
+        "提醒：WeChat 目標聊天室必須已開啟在畫面上（或拉成獨立視窗）".to_string()
+    } else {
+        "提醒：獨立聊天室視窗最穩最快，未獨立請確認側欄可見或已釘選".to_string()
+    };
+    let mut state = PopupState {
+        title: format!("Muse.AI 即將代發（{plat_label}）"),
+        target: format!("目標聊天室：{chat_name}"),
+        tip,
+        sec: 3,
+        tick: 0,
+    };
+
+    unsafe {
+        let sw = GetSystemMetrics(SM_CXSCREEN);
+        let sh = GetSystemMetrics(SM_CYSCREEN);
+        let x = ((sw - POPUP_W) / 2).max(0);
+        let y = ((sh - POPUP_H) / 2).max(0);
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let popup = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            cls_name,
+            PCWSTR::null(),
+            WS_POPUP | WS_VISIBLE,
+            x,
+            y,
+            POPUP_W,
+            POPUP_H,
+            None,
+            None,
+            hinst,
+            Some(&mut state as *mut PopupState as *const core::ffi::c_void),
+        );
+        if let Ok(ph) = popup {
+            let rgn = CreateRoundRectRgn(0, 0, POPUP_W + 1, POPUP_H + 1, 18, 18);
+            let _ = SetWindowRgn(ph, rgn, true);
+            let _ = ShowWindow(ph, SW_SHOWNOACTIVATE);
+            for tick in 0..60u32 {
+                state.tick = tick;
+                state.sec = 3 - (tick / 20);
+                let _ = InvalidateRect(ph, None, false);
+                let _ = UpdateWindow(ph);
+                let mut wm = MSG::default();
+                while PeekMessageW(&mut wm, ph, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&wm);
+                    DispatchMessageW(&wm);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let _ = DestroyWindow(ph);
+        } else {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+    }
+}
+
+#[cfg(windows)]
 fn execute_live_send(cmd: &SendCommand, line_send_key: &str) -> (&'static str, String) {
     use windows::core::{Interface, BSTR};
     use windows::Win32::Foundation::HWND;
@@ -1061,60 +1286,7 @@ fn execute_live_send(cmd: &SendCommand, line_send_key: &str) -> (&'static str, S
         ok
     }
 
-    // Show a topmost, non-activating 3-second countdown popup (bottom-right) so the user
-    // gets a clear visual heads-up to pause mouse & keyboard before the daemon acts.
-    unsafe {
-        use windows::core::{w, PCWSTR};
-        use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, DispatchMessageW, GetSystemMetrics, PeekMessageW,
-            SetWindowTextW, ShowWindow, TranslateMessage, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
-            SW_SHOWNOACTIVATE, WINDOW_STYLE, WS_BORDER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-            WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
-        };
-        const SS_CENTER: u32 = 0x0000_0001;
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
-        let width = 560i32;
-        let height = 140i32;
-        let x = ((sw - width) / 2).max(0);
-        let y = ((sh - height) / 2).max(0);
-        let plat_label = if cmd.platform == "wechat" { "WeChat" } else { "LINE" };
-        let initial = format!("\n\n【 Muse.AI 即將代發（{plat_label}）】\n\n3 秒後自動操作，請先暫停滑鼠與鍵盤…");
-        let wide_init: Vec<u16> = initial.encode_utf16().chain(std::iter::once(0)).collect();
-        let popup = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            w!("STATIC"),
-            PCWSTR(wide_init.as_ptr()),
-            WS_POPUP | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(SS_CENTER),
-            x,
-            y,
-            width,
-            height,
-            None,
-            None,
-            None,
-            None,
-        );
-        if let Ok(ph) = popup {
-            let _ = ShowWindow(ph, SW_SHOWNOACTIVATE);
-            for sec in (1..=3).rev() {
-                let msg = format!("\n\n【 Muse.AI 即將代發（{plat_label}）】\n\n{sec} 秒後自動操作，請先暫停滑鼠與鍵盤…");
-                let wide: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
-                let _ = SetWindowTextW(ph, PCWSTR(wide.as_ptr()));
-                for _ in 0..20 {
-                    let mut wm = MSG::default();
-                    while PeekMessageW(&mut wm, ph, 0, 0, PM_REMOVE).as_bool() {
-                        let _ = TranslateMessage(&wm);
-                        DispatchMessageW(&wm);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-            }
-            let _ = DestroyWindow(ph);
-        } else {
-            std::thread::sleep(std::time::Duration::from_secs(3));
-        }
-    }
+    show_countdown_popup(&cmd.platform, &cmd.chat_name);
 
     let (target_hwnd, existing_len) = match locate_target_input(&cmd.platform, &cmd.chat_name) {
         Ok(x) => x,
