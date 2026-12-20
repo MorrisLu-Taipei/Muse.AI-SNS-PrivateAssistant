@@ -10,13 +10,7 @@
 
 | 日期 | 版本 / 項目 | 摘要 |
 |---|---|---|
-| 2026-12-20 | v0.1 POC | Rust daemon 盤點版（只找 LINE / WeChat 本機資料檔位置，不讀訊息內容、不發送、不連網）；`.env` 設定、白名單預設空、預覽閘門 `DRY_RUN=true` |
-| 2026-12-20 | 架構定案 | 拿掉 GitHub 中繼與雲端儲存，改本機交接 `inbox/events/`、`inbox/status/`（daemon 唯寫）與 `state/`（Muse 唯寫）分流，避免雙寫衝突；不用地端 AI，經遮罩的白名單欄位才送 Muse AI（雲端）分析 |
-| 2026-12-20 | Review 修正 | R1–R10、C1 編譯錯誤、S1–S3、Founder 決策 F1–F6（每 5 分鐘批次、TODO 打勾＝已回復、PII 遮罩開關、90 天保留）已對齊；系統架構圖與作業流程圖寫入本 README |
-| 2026-12-20 | UI 規格 | Q1–Q6 回覆（`review/06_MUSE_UI_SPEC.md`）與 SNS 專區 Web UI 規劃（`docs/sns-web-ui-plan.md`）；90 天清理分工：daemon 清 `inbox/events/`、Muse 清 `state/` 的 done/dismissed、保護 pending |
-| 2026-12-20 | 資料來源定案 | A2 Windows UI Automation 為 v0.2 主路線（review/08 實機、review/09 確認）；安裝說明合併單一來源 `docs/INSTALL_FOR_*` |
-| 2026-12-20 | 本機互通定案 | 系統架構圖與作業流程圖更新：雲端 Muse 經 User 本機 Muse Windows App 配對裝置 `files.read` 直接唯讀本機 inbox；不用 GitHub 中繼、不用 Webhook、不用手動上傳（review/10，實測 79 則） |
-| 2026-12-20 | 代發規格定案 | User 在 SNS 專區按送出才代發（send queue / outbox、兩段確認、防送錯聊天室、絕不自動送出）；規格見 `review/11_SEND_ON_CLICK_SPEC.md`，v0.3.0 已實作並實機測通 |
+| 2026-12-20 | v0.4.1 | 詐騙自動回覆規則：邀請加入群組／換群類詐騙訊息，`approved_by=user_rule_scam_warning` 授權自動回覆「是詐騙訊息 [From Muse AI]」，同一波只回一次；`send_allow_scam_warning_rule` 開關預設關閉，需 User 在 `.env` 開啟後才啟用（目前尚未開啟）；支援引用原訊息回覆 `quote_text` |
 | 2026-12-20 | v0.3.0 實機測通 | daemon v0.3.0 正式收集（103 則：LINE 95、WeChat 8，read_errors=0）；雲端 Muse 每 5 分鐘經配對裝置 `files.read` 讀新增段，匯入前做上下文 review（同聊天室最近 8 則）把建議回復預填 SNS 專區訊息框；User 按送出後 Muse `files.write` 寫 `outbox/send-queue/*.json`，daemon 防送錯檢查後代發，2026-12-20 18:22 回報 `status=sent` 並回讀確認，全鏈路驗證完成；PC 離線時本輪跳過、游標不前進，上線後自動補讀 |
 
 ## 使用者情境故事：訊息很多，重要的卻漏回
