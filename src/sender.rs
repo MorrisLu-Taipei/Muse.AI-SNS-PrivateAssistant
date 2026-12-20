@@ -93,7 +93,7 @@ pub struct SendCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RejectReason {
-    Invalid(&'static str),
+    Invalid(&'static str, &'static str), // (error_code, message)
     Expired,
 }
 
@@ -243,54 +243,55 @@ pub fn validate_command(
         .or_else(|| extract_json_str(raw_json, "id"));
     let schema = extract_json_str(raw_json, "schema").unwrap_or_default();
     if schema != "private-sns/send-command/v1" && schema != "private-sns/send-request/v1" {
-        return Err((command_id, RejectReason::Invalid("schema 不符（僅接受 send-command/v1 或 send-request/v1）")));
+        return Err((command_id, RejectReason::Invalid("invalid_command", "schema 不符（僅接受 send-command/v1 或 send-request/v1）")));
     }
     let cid = match command_id.clone() {
         Some(c) if is_safe_id(&c) => c,
-        _ => return Err((None, RejectReason::Invalid("command_id / id 不合法"))),
+        _ => return Err((None, RejectReason::Invalid("invalid_command", "command_id / id 不合法"))),
     };
     let approved_by = extract_json_str(raw_json, "approved_by").unwrap_or_default();
     let approved_ok = approved_by == "user_click"
+        || approved_by == "mcp_auto_permission"
         || (allow_scam_warning_rule && approved_by == "user_rule_scam_warning");
     if !approved_ok {
-        let msg = if approved_by == "user_rule_scam_warning" {
-            "user_rule_scam_warning 未開啟（需設 SEND_ALLOW_SCAM_WARNING_RULE=true）"
+        let (code, msg) = if approved_by == "user_rule_scam_warning" {
+            ("permission_approval_required", "user_rule_scam_warning 未開啟（需設 SEND_ALLOW_SCAM_WARNING_RULE=true）")
         } else {
-            "approved_by 必須為 user_click（或已授權之 user_rule_scam_warning）"
+            ("permission_approval_required", "approved_by 必須為 user_click（或已授權之 user_rule_scam_warning / auto 權限 mcp_auto_permission）")
         };
-        return Err((Some(cid), RejectReason::Invalid(msg)));
+        return Err((Some(cid), RejectReason::Invalid(code, msg)));
     }
     let platform = extract_json_str(raw_json, "platform").unwrap_or_default();
     if platform != "line" && platform != "wechat" {
-        return Err((Some(cid), RejectReason::Invalid("platform 僅支援 line / wechat")));
+        return Err((Some(cid), RejectReason::Invalid("invalid_command", "platform 僅支援 line / wechat")));
     }
     let chat_name = extract_json_str(raw_json, "chat_name").unwrap_or_default();
     let chat_id = extract_json_str(raw_json, "chat_id").unwrap_or_default();
     let wl = if platform == "line" { line_whitelist } else { wechat_whitelist };
     let Some(matched_name) = uia::match_allowed_chat(&chat_name, wl, blacklist) else {
-        return Err((Some(cid), RejectReason::Invalid("聊天室不在白名單或命中黑名單")));
+        return Err((Some(cid), RejectReason::Invalid("permission_hidden", "聊天室不在白名單或命中黑名單")));
     };
     let expected_chat_id = uia::fnv1a_64_hex(&[&platform, &matched_name]);
     if !chat_id.is_empty() && chat_id != expected_chat_id {
-        return Err((Some(cid), RejectReason::Invalid("chat_id 與 chat_name 不相符")));
+        return Err((Some(cid), RejectReason::Invalid("send_target_mismatch", "chat_id 與 chat_name 不相符")));
     }
     let text = extract_json_str(raw_json, "text").unwrap_or_default();
     if text.trim().is_empty() {
-        return Err((Some(cid), RejectReason::Invalid("text 不可為空")));
+        return Err((Some(cid), RejectReason::Invalid("invalid_command", "text 不可為空")));
     }
     if text.chars().count() > MAX_TEXT_CHARS {
-        return Err((Some(cid), RejectReason::Invalid("text 超過 2000 字上限")));
+        return Err((Some(cid), RejectReason::Invalid("invalid_command", "text 超過 2000 字上限")));
     }
     let claimed_hash = extract_json_str(raw_json, "text_sha256")
         .unwrap_or_default()
         .to_ascii_lowercase();
     let actual_hash = sha256_hex(text.as_bytes());
     if claimed_hash != actual_hash {
-        return Err((Some(cid), RejectReason::Invalid("text_sha256 校驗不符")));
+        return Err((Some(cid), RejectReason::Invalid("invalid_command", "text_sha256 校驗不符")));
     }
     let expires_at = extract_json_str(raw_json, "expires_at").unwrap_or_default();
     let Some(exp_unix) = parse_rfc3339_unix(&expires_at) else {
-        return Err((Some(cid), RejectReason::Invalid("expires_at 格式錯誤")));
+        return Err((Some(cid), RejectReason::Invalid("invalid_command", "expires_at 格式錯誤")));
     };
     if (now_unix as i64) > exp_unix {
         return Err((Some(cid), RejectReason::Expired));
@@ -327,6 +328,7 @@ fn write_send_log(
     text_sha256: &str,
     text_len: usize,
     status: &str,
+    error_code: &str,
     reason: &str,
     now_unix: u64,
 ) -> Result<(), String> {
@@ -338,13 +340,14 @@ fn write_send_log(
     };
     let path = log_dir.join(format!("{safe_id}.json"));
     let json = format!(
-        "{{\n  \"schema\": \"private-sns/send-log/v1\",\n  \"command_id\": \"{}\",\n  \"platform\": \"{}\",\n  \"chat_id\": \"{}\",\n  \"approved_by\": \"{}\",\n  \"approved_at\": \"{}\",\n  \"processed_at_unix\": {now_unix},\n  \"status\": \"{}\",\n  \"reason\": \"{}\",\n  \"text_sha256\": \"{}\",\n  \"text_len\": {text_len}\n}}\n",
+        "{{\n  \"schema\": \"private-sns/send-log/v1\",\n  \"command_id\": \"{}\",\n  \"platform\": \"{}\",\n  \"chat_id\": \"{}\",\n  \"approved_by\": \"{}\",\n  \"approved_at\": \"{}\",\n  \"processed_at_unix\": {now_unix},\n  \"status\": \"{}\",\n  \"error_code\": \"{}\",\n  \"reason\": \"{}\",\n  \"text_sha256\": \"{}\",\n  \"text_len\": {text_len}\n}}\n",
         crate::json_escape(command_id),
         crate::json_escape(platform),
         crate::json_escape(chat_id),
         crate::json_escape(approved_by),
         crate::json_escape(approved_at),
         crate::json_escape(status),
+        crate::json_escape(error_code),
         crate::json_escape(reason),
         crate::json_escape(text_sha256),
     );
@@ -353,6 +356,7 @@ fn write_send_log(
 }
 
 /// Process pending send commands in `outbox/send-queue/` (one at a time).
+/// Enforces AccountGuard, 4-tier ChatPermission, rate limits, and structured error codes.
 /// Returns `(processed_count, unknown_count)`.
 #[allow(clippy::too_many_arguments)]
 pub fn process_send_queue(
@@ -364,6 +368,8 @@ pub fn process_send_queue(
     wechat_whitelist: &[String],
     blacklist: &[String],
     limiter: &mut RateLimiter,
+    perms: &crate::permissions::PermissionStore,
+    account_ok: bool,
 ) -> (usize, usize) {
     if !send_cfg.enabled || paused || !queue_dir.is_dir() {
         return (0, 0);
@@ -421,18 +427,76 @@ pub fn process_send_queue(
         ) {
             Ok(c) => c,
             Err((maybe_id, reason)) => {
-                let (st, msg) = match reason {
-                    RejectReason::Expired => ("expired", "指令已超過 expires_at"),
-                    RejectReason::Invalid(m) => ("aborted", m),
+                let (st, code, msg) = match reason {
+                    RejectReason::Expired => ("expired", "approval_expired", "指令已超過 expires_at"),
+                    RejectReason::Invalid(c, m) => ("aborted", c, m),
                 };
                 // Never silently drop a rejected command: fall back to safe filename stem!
                 let log_id = maybe_id.or(file_stem).unwrap_or_else(|| format!("unknown-{now}"));
-                let _ = write_send_log(log_dir, &log_id, "", "", "", "", "", 0, st, msg, now);
-                eprintln!("警告: 代發指令 {log_id} 被拒絕（{st}）: {msg}");
+                let _ = write_send_log(log_dir, &log_id, "", "", "", "", "", 0, st, code, msg, now);
+                eprintln!("警告: 代發指令 {log_id} 被拒絕（{st}/{code}）: {msg}");
                 processed += 1;
                 continue;
             }
         };
+
+        // Account Guard check: if runtime account fingerprint changed, fail closed!
+        if !account_ok {
+            let _ = write_send_log(
+                log_dir,
+                &cmd.command_id,
+                &cmd.platform,
+                &cmd.chat_id,
+                &cmd.approved_by,
+                &cmd.approved_at,
+                &cmd.text_sha256,
+                cmd.text.chars().count(),
+                "aborted",
+                "account_mismatch",
+                "偵測到帳號切換或指紋未驗證，已自動停送，請於 Dashboard 確認帳號或重啟",
+                now,
+            );
+            processed += 1;
+            continue;
+        }
+
+        // Enforce 4-tier chat permission (default: Read — Wait: preserve explicit user_click
+        // compatibility only when permission is Confirm or Auto; Hidden/Read always block!).
+        let perm = perms.get(&cmd.platform, &cmd.chat_id, false);
+        let perm_err: Option<(&'static str, &'static str)> = match perm {
+            crate::permissions::ChatPermission::Hidden => {
+                Some(("permission_hidden", "聊天室權限為 hidden，禁止代發"))
+            }
+            crate::permissions::ChatPermission::Read => {
+                Some(("permission_read_only", "聊天室權限為 read（預設唯讀），請於 Dashboard 改為 confirm 或 auto"))
+            }
+            crate::permissions::ChatPermission::Confirm => {
+                if cmd.approved_by == "mcp_auto_permission" {
+                    Some(("permission_approval_required", "聊天室權限為 confirm，MCP 不得自動代發"))
+                } else {
+                    None
+                }
+            }
+            crate::permissions::ChatPermission::Auto => None,
+        };
+        if let Some((code, msg)) = perm_err {
+            let _ = write_send_log(
+                log_dir,
+                &cmd.command_id,
+                &cmd.platform,
+                &cmd.chat_id,
+                &cmd.approved_by,
+                &cmd.approved_at,
+                &cmd.text_sha256,
+                cmd.text.chars().count(),
+                "aborted",
+                code,
+                msg,
+                now,
+            );
+            processed += 1;
+            continue;
+        }
 
         // Check cancellation marker file: `<command_id>.cancel`
         if queue_dir.join(format!("{}.cancel", cmd.command_id)).exists() {
@@ -446,6 +510,7 @@ pub fn process_send_queue(
                 &cmd.text_sha256,
                 cmd.text.chars().count(),
                 "aborted",
+                "approval_cancelled",
                 "使用者已取消",
                 now,
             );
@@ -466,6 +531,12 @@ pub fn process_send_queue(
             execute_live_send(&cmd, &send_cfg.line_send_key)
         };
 
+        let error_code = match status {
+            "sent" | "dry_run_ok" => "",
+            "unknown" => "unknown_delivery",
+            _ if reason.contains("找不到目標") || reason.contains("多個同名") => "send_target_mismatch",
+            _ => "invalid_command",
+        };
         if status == "unknown" {
             unknown += 1;
         }
@@ -479,6 +550,7 @@ pub fn process_send_queue(
             &cmd.text_sha256,
             cmd.text.chars().count(),
             status,
+            error_code,
             &reason,
             now,
         );
@@ -1167,7 +1239,7 @@ mod tests {
         let auto = make_valid_json("AI 測試", "ai_auto", "2026-12-20T17:10:00+08:00");
         assert!(matches!(
             validate_command(&auto, now, &wl, &[], &[], false),
-            Err((_, RejectReason::Invalid(_)))
+            Err((_, RejectReason::Invalid(_, _)))
         ));
 
         // user_rule_scam_warning only allowed when opt-in flag is true

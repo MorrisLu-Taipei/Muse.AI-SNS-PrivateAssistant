@@ -5,6 +5,7 @@ config.toml
 outbox/
 inbox/
 state/
+bridge/
 target/
 *.edb
 *.db

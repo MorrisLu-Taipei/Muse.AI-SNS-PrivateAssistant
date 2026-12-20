@@ -1,0 +1,87 @@
+{
+  "schema": "private-sns/uia-rules/v1",
+  "separator": ", ",
+  "mention_markers": [
+    "您已被標註。",
+    "您已被標註",
+    "You were mentioned",
+    "メンションされました",
+    "멘션됨"
+  ],
+  "read_prefixes": [
+    "已讀",
+    "Read",
+    "既読",
+    "읽음"
+  ],
+  "time_prefixes": [
+    "上午 ",
+    "下午 ",
+    "午前 ",
+    "午後 ",
+    "오전 ",
+    "오후 "
+  ],
+  "time_suffixes": [
+    " AM",
+    " PM"
+  ],
+  "yesterday_markers": [
+    "昨天",
+    "Yesterday",
+    "昨日",
+    "어제"
+  ],
+  "member_suffixes": [
+    "人",
+    " people",
+    "名",
+    "명"
+  ],
+  "reply_menu_labels": [
+    "回覆",
+    "引用",
+    "Reply",
+    "Quote",
+    "リプライ",
+    "답장"
+  ],
+  "line_input_classes": [
+    "AutoSuggestTextArea"
+  ],
+  "line_header_classes": [
+    "LcButton"
+  ],
+  "wechat_input_ids": [
+    "chat_input_field"
+  ],
+  "wechat_input_classes": [
+    "mmui::ChatInputField"
+  ],
+  "wechat_send_labels": [
+    "傳送",
+    "发送",
+    "Send"
+  ],
+  "max_scan_elements": 10000,
+  "chat_kinds": {
+    "personal": {
+      "member_first": false,
+      "member_style": "none",
+      "trailing_title": false,
+      "description": "1-on-1 chat preview: optional unread count, preview body, time or date label"
+    },
+    "group": {
+      "member_first": true,
+      "member_style": "suffixed",
+      "trailing_title": false,
+      "description": "Group chat preview: leading suffixed member count (e.g. 5人, 12 people, 8名, 3명), optional unread count, preview body, time or date label, optional mention marker"
+    },
+    "community": {
+      "member_first": true,
+      "member_style": "bare_or_comma",
+      "trailing_title": true,
+      "description": "Community / OpenChat preview: leading bare or comma-formatted member count (e.g. 1,689), optional unread count, preview body, time or date label, often trailing duplicated chat title"
+    }
+  }
+}

@@ -15,6 +15,7 @@ pub struct RawEvent {
     pub text: String,
     pub source: &'static str, // "window" | "list_preview"
     pub sequence: usize,
+    pub mentioned: bool,
 }
 
 /// Strip trailing member count like " (5)", "(1,691)", or ", 1691人" and trim whitespace.
@@ -149,6 +150,53 @@ pub fn make_event_ids(ev: &RawEvent) -> (String, String, String) {
     (chat_id, message_id, dedup_key)
 }
 
+/// Parse a LINE sidebar `list_preview` accessibility label into `(clean_text, time_label)`
+/// using the default multi-language UIA rules engine (`src/rules.rs`).
+#[allow(dead_code)]
+pub fn clean_line_list_preview(chat_name: &str, raw: &str) -> (String, String) {
+    let rules = crate::rules::UiaRules::default();
+    let (clean, time, _) = rules.clean_line_preview(chat_name, raw);
+    (clean, time)
+}
+
+/// Parse a WeChat 4.x sidebar `list_preview` label into `(sender, clean_text, time_label)`.
+/// Example: `"Room\n[1則]\nAlice: hello\n18:28"` -> `("Alice", "hello", "18:28")`.
+fn clean_wechat_list_preview(
+    chat_name: &str,
+    raw: &str,
+    rules: &crate::rules::UiaRules,
+) -> (String, String, String) {
+    let norm_chat = normalize_chat_name(chat_name);
+    let mut lines: Vec<&str> = raw.lines().map(|l| l.trim()).filter(|l| !l.is_empty()).collect();
+    if let Some(&first) = lines.first() {
+        if normalize_chat_name(first).eq_ignore_ascii_case(&norm_chat) {
+            lines.remove(0);
+        }
+    }
+    let mut time_label = String::new();
+    if let Some(&last) = lines.last() {
+        if rules.is_date_token(last) || last.starts_with("星期") || last.contains('/') {
+            time_label = last.to_string();
+            lines.pop();
+        }
+    }
+    // Drop unread marker like "[1則]" or "[3条]"
+    if let Some(&first) = lines.first() {
+        if first.starts_with('[') && (first.ends_with("則]") || first.ends_with("条]")) {
+            lines.remove(0);
+        }
+    }
+    let joined = lines.join("\n").trim().to_string();
+    if let Some((sd, body)) = joined.split_once(": ") {
+        let s = sd.trim();
+        let b = body.trim();
+        if !s.is_empty() && s.chars().count() <= 40 && !b.is_empty() {
+            return (s.to_string(), b.to_string(), time_label);
+        }
+    }
+    ("self".to_string(), joined, time_label)
+}
+
 /// Heuristic parser for LINE UIA message text items:
 /// Example formats observed via real-machine spike:
 /// - "Sender, message body, 下午 5:18"
@@ -224,12 +272,27 @@ fn find_active_title(
 }
 
 /// Process extracted (control_type_id, name) pairs from a single chat window.
-/// Pure function so it can be unit-tested with sanitized fixtures!
+/// Uses the default multi-language UIA rules engine.
+#[allow(dead_code)]
 pub fn extract_events_from_tree(
     platform: &'static str,
     items: &[(u32, String)],
     whitelist: &[String],
     blacklist: &[String],
+) -> Vec<RawEvent> {
+    let rules = crate::rules::UiaRules::default();
+    extract_events_from_tree_with_rules(platform, items, whitelist, blacklist, &rules, None)
+}
+
+/// Process extracted (control_type_id, name) pairs using data-driven `UiaRules`
+/// and optional `PermissionStore` (skips any `Hidden` chat before emitting events).
+pub fn extract_events_from_tree_with_rules(
+    platform: &'static str,
+    items: &[(u32, String)],
+    whitelist: &[String],
+    blacklist: &[String],
+    rules: &crate::rules::UiaRules,
+    perms: Option<&crate::permissions::PermissionStore>,
 ) -> Vec<RawEvent> {
     if whitelist.is_empty() {
         return Vec::new();
@@ -239,38 +302,55 @@ pub fn extract_events_from_tree(
 
     // 1. Check active chat window messages if the active title is whitelisted.
     if let Some(active_chat) = find_active_title(items, whitelist, blacklist) {
-        let text_ct = 50020u32; // UIA_TextControlTypeId
-        for (ct, name) in items {
-            if *ct != text_ct {
-                continue;
-            }
-            if platform == "line" {
-                if let Some((sender, time_label, text)) = parse_line_text_item(name) {
-                    seq += 1;
-                    out.push(RawEvent {
-                        platform,
-                        chat_name: active_chat.clone(),
-                        sender,
-                        time_label,
-                        text,
-                        source: "window",
-                        sequence: seq,
-                    });
+        let active_chat_id = fnv1a_64_hex(&[platform, &active_chat]);
+        let hidden = perms
+            .map(|p| !p.get(platform, &active_chat_id, false).can_read())
+            .unwrap_or(false);
+        if !hidden {
+            let text_ct = 50020u32; // UIA_TextControlTypeId
+            for (ct, name) in items {
+                if *ct != text_ct {
+                    continue;
                 }
-            } else {
-                // WeChat 4.2: include non-trivial text items distinct from the title
-                let t = name.trim();
-                if t.chars().count() >= 2 && normalize_chat_name(t) != active_chat {
-                    seq += 1;
-                    out.push(RawEvent {
-                        platform,
-                        chat_name: active_chat.clone(),
-                        sender: "unknown".to_string(),
-                        time_label: String::new(),
-                        text: t.to_string(),
-                        source: "window",
-                        sequence: seq,
-                    });
+                if platform == "line" {
+                    if let Some((sender, time_label, text)) = parse_line_text_item(name) {
+                        seq += 1;
+                        let mentioned = text.contains('@') && rules.is_mention_marker(name);
+                        out.push(RawEvent {
+                            platform,
+                            chat_name: active_chat.clone(),
+                            sender,
+                            time_label,
+                            text,
+                            source: "window",
+                            sequence: seq,
+                            mentioned,
+                        });
+                    }
+                } else {
+                    // WeChat 4.2: include non-trivial text items distinct from the title & UI chrome
+                    let t = name.trim();
+                    let is_member_tag = t.starts_with('(')
+                        && t.ends_with(')')
+                        && t.len() >= 3
+                        && t[1..t.len() - 1].chars().all(|c| c.is_ascii_digit() || c == ',');
+                    if t.chars().count() >= 2
+                        && normalize_chat_name(t) != active_chat
+                        && !rules.is_wechat_send_label(t)
+                        && !is_member_tag
+                    {
+                        seq += 1;
+                        out.push(RawEvent {
+                            platform,
+                            chat_name: active_chat.clone(),
+                            sender: "unknown".to_string(),
+                            time_label: String::new(),
+                            text: t.to_string(),
+                            source: "window",
+                            sequence: seq,
+                            mentioned: t.contains('@'),
+                        });
+                    }
                 }
             }
         }
@@ -287,20 +367,36 @@ pub fn extract_events_from_tree(
             continue;
         }
         if let Some((chat_name, preview)) = match_list_preview(name, whitelist, blacklist) {
+            let chat_id = fnv1a_64_hex(&[platform, &chat_name]);
+            let hidden = perms
+                .map(|p| !p.get(platform, &chat_id, false).can_read())
+                .unwrap_or(false);
+            if hidden {
+                continue;
+            }
             // Skip pure header button like "GroupName, 1691人" with no preview body
             let norm_prev = normalize_chat_name(&preview);
             if norm_prev.eq_ignore_ascii_case(&chat_name) {
                 continue;
             }
+            let (sender, clean_text, time_label, mentioned) = if platform == "line" {
+                let (ct, tl, m) = rules.clean_line_preview(&chat_name, &preview);
+                ("preview".to_string(), ct, tl, m)
+            } else {
+                let (sd, ct, tl) = clean_wechat_list_preview(&chat_name, &preview, rules);
+                let m = ct.contains('@');
+                (sd, ct, tl, m)
+            };
             seq += 1;
             out.push(RawEvent {
                 platform,
                 chat_name,
-                sender: "preview".to_string(),
-                time_label: String::new(),
-                text: preview,
+                sender,
+                time_label,
+                text: clean_text,
                 source: "list_preview",
                 sequence: seq,
+                mentioned,
             });
         }
     }
@@ -309,10 +405,24 @@ pub fn extract_events_from_tree(
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 pub fn collect_all(
     line_whitelist: &[String],
     wechat_whitelist: &[String],
     blacklist: &[String],
+) -> Result<(Vec<RawEvent>, usize), String> {
+    let rules = crate::rules::UiaRules::default();
+    let perms = crate::permissions::PermissionStore::new();
+    collect_all_with_rules(line_whitelist, wechat_whitelist, blacklist, &rules, &perms)
+}
+
+#[cfg(windows)]
+pub fn collect_all_with_rules(
+    line_whitelist: &[String],
+    wechat_whitelist: &[String],
+    blacklist: &[String],
+    rules: &crate::rules::UiaRules,
+    perms: &crate::permissions::PermissionStore,
 ) -> Result<(Vec<RawEvent>, usize), String> {
     if line_whitelist.is_empty() && wechat_whitelist.is_empty() {
         return Ok((Vec::new(), 0));
@@ -443,9 +553,8 @@ pub fn collect_all(
                 errors += 1;
                 continue;
             };
-            // LINE's left sidebar can exceed 2,000 UIA elements, placing the active chat
-            // header and message list past index 2,000.
-            let max_items = len.min(10_000);
+            let cap = rules.max_scan_elements.clamp(1_000, 50_000) as i32;
+            let max_items = len.min(cap);
             let mut items: Vec<(u32, String)> = Vec::with_capacity(max_items as usize);
             for i in 0..max_items {
                 let Ok(el) = arr.GetElement(i) else {
@@ -468,7 +577,14 @@ pub fn collect_all(
             } else {
                 wechat_whitelist
             };
-            let evs = extract_events_from_tree(target.platform, &items, wl, blacklist);
+            let evs = extract_events_from_tree_with_rules(
+                target.platform,
+                &items,
+                wl,
+                blacklist,
+                rules,
+                Some(perms),
+            );
             all_events.extend(evs);
         }
 
@@ -481,10 +597,22 @@ pub fn collect_all(
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 pub fn collect_all(
     _line_whitelist: &[String],
     _wechat_whitelist: &[String],
     _blacklist: &[String],
+) -> Result<(Vec<RawEvent>, usize), String> {
+    Ok((Vec::new(), 0))
+}
+
+#[cfg(not(windows))]
+pub fn collect_all_with_rules(
+    _line_whitelist: &[String],
+    _wechat_whitelist: &[String],
+    _blacklist: &[String],
+    _rules: &crate::rules::UiaRules,
+    _perms: &crate::permissions::PermissionStore,
 ) -> Result<(Vec<RawEvent>, usize), String> {
     Ok((Vec::new(), 0))
 }
@@ -560,6 +688,23 @@ mod tests {
     }
 
     #[test]
+    fn cleans_line_list_preview_without_duplicating_group_or_unread_count() {
+        let raw1 = "DemoGroup, 1,689, 17, 測試訊息內容, 2026年12月20日, DemoGroup";
+        let raw2 = "DemoGroup, 1,689, 18, 測試訊息內容, 2026年12月20日, DemoGroup";
+        let (t1, d1) = clean_line_list_preview("DemoGroup", raw1);
+        let (t2, d2) = clean_line_list_preview("DemoGroup", raw2);
+        assert_eq!(t1, "測試訊息內容");
+        assert_eq!(d1, "2026年12月20日");
+        assert_eq!(t1, t2);
+        assert_eq!(d1, d2);
+
+        let raw3 = "RoomA, 5人, 1, @User 明天開會, 2026年12月20日, 您已被標註。";
+        let (t3, d3) = clean_line_list_preview("RoomA", raw3);
+        assert_eq!(t3, "@User 明天開會");
+        assert_eq!(d3, "2026年12月20日");
+    }
+
+    #[test]
     fn dedup_ids_are_deterministic_and_sensitive_to_sequence() {
         let e1 = RawEvent {
             platform: "line",
@@ -569,6 +714,7 @@ mod tests {
             text: "收到".to_string(),
             source: "window",
             sequence: 1,
+            mentioned: false,
         };
         let e2 = RawEvent {
             sequence: 2,

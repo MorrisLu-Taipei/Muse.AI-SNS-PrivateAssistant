@@ -32,7 +32,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+mod mcp;
+mod permissions;
 mod pii;
+mod rules;
 mod sender;
 mod tray;
 mod uia;
@@ -54,6 +57,38 @@ struct InventoryCache {
 }
 
 static INV_CACHE: Mutex<Option<InventoryCache>> = Mutex::new(None);
+static ACCOUNT_GUARD: Mutex<Option<permissions::AccountGuard>> = Mutex::new(None);
+
+pub fn account_guard_snapshot() -> (bool, bool, &'static str) {
+    if let Ok(g) = ACCOUNT_GUARD.lock() {
+        if let Some(ref ag) = *g {
+            return (
+                ag.can_send(),
+                ag.mismatch_detected(),
+                ag.last_error_code().unwrap_or(""),
+            );
+        }
+    }
+    (false, false, "account_mismatch")
+}
+
+pub fn confirm_account_fingerprint(line_dir: Option<&str>, wechat_dir: Option<&str>) -> bool {
+    let fp = permissions::compute_account_fingerprint(line_dir, wechat_dir);
+    if fp.is_empty() {
+        return false;
+    }
+    if let Ok(mut g) = ACCOUNT_GUARD.lock() {
+        if let Some(ref mut ag) = *g {
+            ag.confirm_new_account(fp);
+            return ag.can_send();
+        }
+        let ag = permissions::AccountGuard::new(fp);
+        let ok = ag.can_send();
+        *g = Some(ag);
+        return ok;
+    }
+    false
+}
 
 const MAX_FILES: usize = 10_000;
 // FileStorage: 一般 PC WeChat DB 在 Msg/，故跳過以省掃描；若 POC 實測特定版本 DB 在 FileStorage/ 再調整。
@@ -91,6 +126,8 @@ struct Config {
     line_send_key: String,
     send_max_per_min: usize,
     send_chat_cooldown_sec: u64,
+    mcp_enabled: bool,
+    mcp_port: u16,
 }
 
 impl Default for Config {
@@ -121,6 +158,8 @@ impl Default for Config {
             line_send_key: "enter".to_string(),
             send_max_per_min: 5,
             send_chat_cooldown_sec: 3,
+            mcp_enabled: false,
+            mcp_port: mcp::DEFAULT_MCP_PORT,
         }
     }
 }
@@ -256,6 +295,14 @@ fn parse_config(text: &str) -> Result<Config, String> {
             "SEND_CHAT_COOLDOWN_SEC" => {
                 let n = parse_num(value)?;
                 cfg.send_chat_cooldown_sec = n.max(3);
+            }
+            "MCP_ENABLED" => cfg.mcp_enabled = parse_bool(value)?,
+            "MCP_PORT" => {
+                let n = parse_num(value)?;
+                if !(1..=65535).contains(&n) {
+                    return Err(format!("MCP_PORT 必須介於 1..=65535，收到: {n}"));
+                }
+                cfg.mcp_port = n as u16;
             }
             other => return Err(format!("未知設定項: {other}（第 {} 行）", lineno + 1)),
         }
@@ -763,8 +810,58 @@ fn run_once(
         mask_phone: cfg.pii_mask_phone,
         mask_email: cfg.pii_mask_email,
     };
-    let (raw_events, uia_errors) =
-        uia::collect_all(&cfg.line_whitelist, &cfg.wechat_whitelist, &cfg.blacklist)?;
+    let state_dir_for_send = if cfg.dry_run {
+        PathBuf::from("state")
+    } else {
+        PathBuf::from(&cfg.inbox_dir)
+            .parent()
+            .map(|p| p.join("state"))
+            .unwrap_or_else(|| PathBuf::from("state"))
+    };
+    let uia_rules = rules::load_rules(Path::new("config").join("uia-rules.json").as_path());
+    let perm_store = permissions::PermissionStore::load(&state_dir_for_send);
+    let (eff_line_wl, eff_wechat_wl, eff_bl) = web::effective_chat_lists(
+        &state_dir_for_send,
+        &cfg.line_whitelist,
+        &cfg.wechat_whitelist,
+        &cfg.blacklist,
+    );
+
+    // Account Guard check: fail closed if runtime account folder fingerprint changes.
+    let line_dir_opt = if cfg.line_data_dir.is_empty() {
+        Some(default_line_dir().to_string_lossy().to_string())
+    } else {
+        Some(cfg.line_data_dir.clone())
+    };
+    let wechat_dir_opt = if cfg.wechat_data_dir.is_empty() {
+        Some(default_wechat_dir().to_string_lossy().to_string())
+    } else {
+        Some(cfg.wechat_data_dir.clone())
+    };
+    let cur_fp = permissions::compute_account_fingerprint(
+        line_dir_opt.as_deref(),
+        wechat_dir_opt.as_deref(),
+    );
+    let account_ok = if let Ok(mut g) = ACCOUNT_GUARD.lock() {
+        if g.is_none() {
+            *g = Some(permissions::AccountGuard::new(cur_fp.clone()));
+        }
+        if let Some(ref mut ag) = *g {
+            ag.check(&cur_fp)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let (raw_events, uia_errors) = uia::collect_all_with_rules(
+        &eff_line_wl,
+        &eff_wechat_wl,
+        &eff_bl,
+        &uia_rules,
+        &perm_store,
+    )?;
     let seen_path = status_dir.join("seen-ids.txt");
     let (mut seen_order, mut seen_set) = load_seen(&seen_path);
     let mut new_lines: Vec<String> = Vec::new();
@@ -793,7 +890,7 @@ fn run_once(
             .collect::<Vec<_>>()
             .join(", ");
         let line = format!(
-            "{{\"schema\": \"private-sns/message/v1\", \"platform\": \"{}\", \"chat_id\": \"{}\", \"chat_name\": \"{}\", \"message_id\": \"{}\", \"sender\": \"{}\", \"sent_at\": \"{}\", \"sent_unix\": {now}, \"source\": \"{}\", \"text\": \"{}\", \"pii_redacted\": {is_redacted}, \"redacted_types\": [{rtypes_json}]}}",
+            "{{\"schema\": \"private-sns/message/v1\", \"platform\": \"{}\", \"chat_id\": \"{}\", \"chat_name\": \"{}\", \"message_id\": \"{}\", \"sender\": \"{}\", \"sent_at\": \"{}\", \"sent_unix\": {now}, \"source\": \"{}\", \"text\": \"{}\", \"mentioned\": {}, \"pii_redacted\": {is_redacted}, \"redacted_types\": [{rtypes_json}]}}",
             ev.platform,
             chat_id,
             json_escape(&ev.chat_name),
@@ -802,6 +899,7 @@ fn run_once(
             json_escape(&if ev.time_label.is_empty() { date_str.clone() } else { ev.time_label.clone() }),
             ev.source,
             json_escape(&redacted.text),
+            ev.mentioned,
         );
         new_lines.push(line);
         seen_set.insert(dedup_key.clone());
@@ -826,24 +924,88 @@ fn run_once(
         chat_cooldown_sec: cfg.send_chat_cooldown_sec,
     };
     let send_queue_dir = PathBuf::from("outbox").join("send-queue");
-    let state_dir_for_send = if cfg.dry_run {
-        PathBuf::from("state")
-    } else {
-        PathBuf::from(&cfg.inbox_dir)
-            .parent()
-            .map(|p| p.join("state"))
-            .unwrap_or_else(|| PathBuf::from("state"))
-    };
     let send_log_dir = state_dir_for_send.join("send-log");
+
+    // Scam Guard local keyword rule (5 safety locks: scam_guard.enabled, send_enabled,
+    // send_allow_scam_warning_rule, chat permission == Auto, per-chat 10-min cooldown + dedup).
+    let scam_cfg = web::load_scam_guard(&state_dir_for_send);
+    if scam_cfg.enabled && cfg.send_enabled && cfg.send_allow_scam_warning_rule && !new_lines.is_empty() {
+        let scam_state_path = state_dir_for_send.join("scam-replied.txt");
+        let (mut scam_seen_order, mut scam_seen_set) = load_seen(&scam_state_path);
+        let cooldown_path = state_dir_for_send.join("scam-cooldown.txt");
+        let mut last_chat_ts: std::collections::HashMap<String, u64> = fs::read_to_string(&cooldown_path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| {
+                let (k, v) = l.split_once('=')?;
+                Some((k.to_string(), v.trim().parse::<u64>().ok()?))
+            })
+            .collect();
+        let mut scam_dirty = false;
+        for ev in &raw_events {
+            if ev.source != "window" || ev.sender == "self" || ev.sender == "preview" {
+                continue;
+            }
+            if !scam_cfg.matches_keyword(&ev.text) {
+                continue;
+            }
+            let (chat_id, message_id, dedup_key) = uia::make_event_ids(ev);
+            if scam_seen_set.contains(&dedup_key) {
+                continue;
+            }
+            if perm_store.get(ev.platform, &chat_id, false) != permissions::ChatPermission::Auto {
+                continue;
+            }
+            let chat_key = format!("{}:{chat_id}", ev.platform);
+            if let Some(&prev_ts) = last_chat_ts.get(&chat_key) {
+                if now.saturating_sub(prev_ts) < 600 {
+                    continue; // max 1 scam warning per chat per 10 minutes
+                }
+            }
+            let cmd_id = format!("scam-{}-{message_id}", ev.platform);
+            let reply_hash = sender::sha256_hex(scam_cfg.reply_text.as_bytes());
+            let created_iso = mcp::format_rfc3339_utc(now);
+            let expires_iso = mcp::format_rfc3339_utc(now + 300);
+            let quote_snippet: String = ev.text.chars().take(60).collect();
+            let req_json = format!(
+                "{{\n  \"schema\": \"private-sns/send-request/v1\",\n  \"id\": \"{}\",\n  \"platform\": \"{}\",\n  \"chat_id\": \"{chat_id}\",\n  \"chat_name\": \"{}\",\n  \"quote_text\": \"{}\",\n  \"text\": \"{}\",\n  \"text_sha256\": \"{reply_hash}\",\n  \"approved_by\": \"user_rule_scam_warning\",\n  \"created_at\": \"{created_iso}\",\n  \"expires_at\": \"{expires_iso}\"\n}}\n",
+                json_escape(&cmd_id),
+                ev.platform,
+                json_escape(&ev.chat_name),
+                json_escape(&quote_snippet),
+                json_escape(&scam_cfg.reply_text),
+            );
+            if fs::create_dir_all(&send_queue_dir).is_ok()
+                && write_atomic_inner(&send_queue_dir.join(format!("{cmd_id}.json")), &req_json, false).is_ok()
+            {
+                scam_seen_set.insert(dedup_key.clone());
+                scam_seen_order.push(dedup_key);
+                last_chat_ts.insert(chat_key, now);
+                scam_dirty = true;
+            }
+        }
+        if scam_dirty {
+            let _ = save_seen(&scam_state_path, &scam_seen_order);
+            let cd_text = last_chat_ts
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let _ = write_atomic_inner(&cooldown_path, &cd_text, false);
+        }
+    }
+
     let (send_processed, send_unknown) = sender::process_send_queue(
         &send_cfg,
         send_paused,
         &send_queue_dir,
         &send_log_dir,
-        &cfg.line_whitelist,
-        &cfg.wechat_whitelist,
-        &cfg.blacklist,
+        &eff_line_wl,
+        &eff_wechat_wl,
+        &eff_bl,
         limiter,
+        &perm_store,
+        account_ok,
     );
     let cleaned_send_logs =
         sender::cleanup_expired_send_logs(&send_log_dir, cfg.retention_days, now);
@@ -852,14 +1014,14 @@ fn run_once(
 
     // 輸出非機密設定與健康狀態摘要 config-summary.json，供 Muse SNS 專區唯讀顯示（不碰 .env）。
     let summary = format!(
-        "{{\n  \"schema\": \"private-sns/config-summary/v1\",\n  \"daemon_version\": \"{DAEMON_VERSION}\",\n  \"started_unix\": {started_unix},\n  \"last_run_unix\": {now},\n  \"dry_run\": {},\n  \"read_interval_sec\": {},\n  \"muse_analyze_interval_sec\": {},\n  \"retention_days\": {},\n  \"line_whitelist_count\": {},\n  \"wechat_whitelist_count\": {},\n  \"blacklist_count\": {},\n  \"pii_guardrail_enabled\": {},\n  \"pii_mask_otp\": {},\n  \"pii_mask_secrets\": {},\n  \"pii_mask_id\": {},\n  \"pii_mask_card\": {},\n  \"pii_mask_phone\": {},\n  \"pii_mask_email\": {},\n  \"send_enabled\": {},\n  \"send_dry_run\": {},\n  \"send_allow_scam_warning_rule\": {},\n  \"send_paused\": {send_paused},\n  \"send_processed_last_run\": {send_processed},\n  \"send_unknown_last_run\": {send_unknown},\n  \"line_file_count\": {line_file_count},\n  \"wechat_file_count\": {wechat_file_count},\n  \"read_errors\": {total_read_errors},\n  \"uia_errors\": {uia_errors},\n  \"truncated\": {any_truncated},\n  \"events_written_last_run\": {},\n  \"events_seen_total\": {},\n  \"pii_redacted_count\": {pii_redacted_count},\n  \"cleaned_expired_files\": {}\n}}\n",
+        "{{\n  \"schema\": \"private-sns/config-summary/v1\",\n  \"daemon_version\": \"{DAEMON_VERSION}\",\n  \"started_unix\": {started_unix},\n  \"last_run_unix\": {now},\n  \"dry_run\": {},\n  \"read_interval_sec\": {},\n  \"muse_analyze_interval_sec\": {},\n  \"retention_days\": {},\n  \"line_whitelist_count\": {},\n  \"wechat_whitelist_count\": {},\n  \"blacklist_count\": {},\n  \"pii_guardrail_enabled\": {},\n  \"pii_mask_otp\": {},\n  \"pii_mask_secrets\": {},\n  \"pii_mask_id\": {},\n  \"pii_mask_card\": {},\n  \"pii_mask_phone\": {},\n  \"pii_mask_email\": {},\n  \"send_enabled\": {},\n  \"send_dry_run\": {},\n  \"send_allow_scam_warning_rule\": {},\n  \"send_paused\": {send_paused},\n  \"account_verified\": {account_ok},\n  \"mcp_enabled\": {},\n  \"mcp_port\": {},\n  \"send_processed_last_run\": {send_processed},\n  \"send_unknown_last_run\": {send_unknown},\n  \"line_file_count\": {line_file_count},\n  \"wechat_file_count\": {wechat_file_count},\n  \"read_errors\": {total_read_errors},\n  \"uia_errors\": {uia_errors},\n  \"truncated\": {any_truncated},\n  \"events_written_last_run\": {},\n  \"events_seen_total\": {},\n  \"pii_redacted_count\": {pii_redacted_count},\n  \"cleaned_expired_files\": {}\n}}\n",
         cfg.dry_run,
         cfg.read_interval_secs,
         cfg.muse_analyze_interval_secs,
         cfg.retention_days,
-        cfg.line_whitelist.len(),
-        cfg.wechat_whitelist.len(),
-        cfg.blacklist.len(),
+        eff_line_wl.len(),
+        eff_wechat_wl.len(),
+        eff_bl.len(),
         cfg.pii_guardrail_enabled,
         cfg.pii_mask_otp,
         cfg.pii_mask_secrets,
@@ -870,6 +1032,8 @@ fn run_once(
         cfg.send_enabled,
         cfg.send_dry_run,
         cfg.send_allow_scam_warning_rule,
+        cfg.mcp_enabled,
+        cfg.mcp_port,
         new_lines.len(),
         seen_order.len(),
         cleaned_files + cleaned_send_logs,
@@ -888,9 +1052,9 @@ fn run_once(
     );
     println!(
         "白名單 LINE {} / WeChat {}；黑名單 {}；上下文前 {} 後 {}；間隔 {} 秒；dry_run={}",
-        cfg.line_whitelist.len(),
-        cfg.wechat_whitelist.len(),
-        cfg.blacklist.len(),
+        eff_line_wl.len(),
+        eff_wechat_wl.len(),
+        eff_bl.len(),
         cfg.context_before,
         cfg.context_after,
         cfg.read_interval_secs,
@@ -970,6 +1134,19 @@ fn main() -> ExitCode {
     if !cfg.dry_run && !Path::new(&cfg.inbox_dir).is_dir() {
         eprintln!("設定錯誤: INBOX_DIR 不存在或不是目錄: {}（請先建立並確認路徑）", cfg.inbox_dir);
         return ExitCode::FAILURE;
+    }
+    if cfg.mcp_enabled {
+        let ui_tmp = web::UiPaths::from_config(&cfg);
+        let mcp_paths = mcp::McpPaths {
+            events_dir: ui_tmp.events_dir,
+            status_dir: ui_tmp.status_dir,
+            state_dir: ui_tmp.state_dir,
+            queue_dir: PathBuf::from("outbox").join("send-queue"),
+        };
+        match mcp::spawn_mcp_server(mcp_paths, cfg.mcp_port) {
+            Ok(url) => println!("本機 MCP Server 已啟動: {url}"),
+            Err(e) => eprintln!("警告: {e}"),
+        }
     }
     if use_tray {
         let ui_paths = web::UiPaths::from_config(&cfg);

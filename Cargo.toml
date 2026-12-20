@@ -1,6 +1,6 @@
 [package]
 name = "private-sns-daemon"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 
 # v0.2: pure read-only Windows UI Automation (A2) + local PII Guardrail (std).
