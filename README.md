@@ -161,6 +161,8 @@ flowchart TD
 
 ## 現況與限制（誠實版）
 
+- **平台支援**：目前 `v0.2.0` 正式支援 **Windows**（A2 UI Automation 唯讀收集 + 本地 PII Guardrail + TigerAI 工作列小 icon）。**macOS 暫不官方實作**（`cargo check` / `cargo test` 可編譯，但抓訊息與 Menu Bar icon 留待有 Mac 環境的貢獻者以 `AXUIElement` + `NSStatusBar` 實作並歡迎 PR）。
+
 - v0.1 是 POC 盤點工具：只找 LINE `.edb` / WeChat `.db` 等資料檔，不讀訊息內容。Windows LINE 與 WeChat 本機資料都是加密的，能不能在登入狀態下讀、怎麼讀，必須先用 User 指定的測試聊天室驗證，不能先承諾讀全部歷史。
 - 資料來源定案 A2：Windows UI Automation（實機實測雙平台全通，A 通知列 0 則、B 加密 DB 風險高，見 review/08 與 review/09）。純唯讀、不模擬點擊/發送，過白名單與 PII Guardrail。
 - 程式尚未在本機編譯驗證（開發環境無 Rust 編譯器）；編譯報錯請貼回 issue / 維護者。
