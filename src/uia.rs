@@ -443,7 +443,9 @@ pub fn collect_all(
                 errors += 1;
                 continue;
             };
-            let max_items = len.min(2_000);
+            // LINE's left sidebar can exceed 2,000 UIA elements, placing the active chat
+            // header and message list past index 2,000.
+            let max_items = len.min(10_000);
             let mut items: Vec<(u32, String)> = Vec::with_capacity(max_items as usize);
             for i in 0..max_items {
                 let Ok(el) = arr.GetElement(i) else {

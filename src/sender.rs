@@ -650,36 +650,43 @@ fn locate_target_input(
             };
             let mut header_ok = false;
             let mut input_len: Option<usize> = None;
-            let max = len.min(2_000);
+            // LINE's left sidebar can easily exceed 2,000 UIA elements, placing the
+            // active chat header and input box past index 2,000.
+            let max = len.min(10_000);
             for i in 0..max {
                 let Ok(el) = arr.GetElement(i) else { continue; };
                 let ct = el.CurrentControlType().map(|c| c.0 as u32).unwrap_or(0);
-                let nm = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
-                let cls = el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default();
-                let aid = el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default();
 
                 if platform == "line" {
-                    if ct == 50000 && uia::normalize_chat_name(&nm).eq_ignore_ascii_case(target_chat) {
-                        header_ok = true;
-                    }
-                    if ct == 50004 && cls == "AutoSuggestTextArea" {
-                        if let Ok(pat) = el.GetCurrentPattern(UIA_ValuePatternId) {
-                            if let Ok(vp) = pat.cast::<IUIAutomationValuePattern>() {
-                                let v = vp.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
-                                input_len = Some(v.chars().count());
+                    if ct == 50000 {
+                        let nm = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                        if uia::normalize_chat_name(&nm).eq_ignore_ascii_case(target_chat) {
+                            header_ok = true;
+                        }
+                    } else if ct == 50004 {
+                        let cls = el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default();
+                        if cls == "AutoSuggestTextArea" {
+                            if let Ok(pat) = el.GetCurrentPattern(UIA_ValuePatternId) {
+                                if let Ok(vp) = pat.cast::<IUIAutomationValuePattern>() {
+                                    let v = vp.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
+                                    input_len = Some(v.chars().count());
+                                }
                             }
                         }
                     }
-                } else if ct == 50004
-                    && aid == "chat_input_field"
-                    && cls == "mmui::ChatInputField"
-                    && uia::normalize_chat_name(&nm).eq_ignore_ascii_case(target_chat)
-                {
-                    header_ok = true;
-                    if let Ok(pat) = el.GetCurrentPattern(UIA_ValuePatternId) {
-                        if let Ok(vp) = pat.cast::<IUIAutomationValuePattern>() {
-                            let v = vp.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
-                            input_len = Some(v.chars().count());
+                } else if ct == 50004 {
+                    let cls = el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default();
+                    let aid = el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default();
+                    if aid == "chat_input_field" && cls == "mmui::ChatInputField" {
+                        let nm = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                        if uia::normalize_chat_name(&nm).eq_ignore_ascii_case(target_chat) {
+                            header_ok = true;
+                            if let Ok(pat) = el.GetCurrentPattern(UIA_ValuePatternId) {
+                                if let Ok(vp) = pat.cast::<IUIAutomationValuePattern>() {
+                                    let v = vp.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
+                                    input_len = Some(v.chars().count());
+                                }
+                            }
                         }
                     }
                 }
@@ -839,30 +846,36 @@ fn execute_live_send(cmd: &SendCommand, line_send_key: &str) -> (&'static str, S
             if did_init { CoUninitialize(); }
             return ("aborted", "無法列舉視窗元素".to_string());
         };
-        let len = arr.Length().unwrap_or(0).min(2_000);
+        let len = arr.Length().unwrap_or(0).min(10_000);
         let mut input_el = None;
         let mut send_btn_el = None;
 
         for i in 0..len {
             let Ok(el) = arr.GetElement(i) else { continue; };
             let ct = el.CurrentControlType().map(|c| c.0 as u32).unwrap_or(0);
-            let nm = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
-            let cls = el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default();
-            let aid = el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default();
             if cmd.platform == "line" {
-                if ct == 50004 && cls == "AutoSuggestTextArea" {
-                    input_el = Some(el);
+                if ct == 50004 {
+                    let cls = el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default();
+                    if cls == "AutoSuggestTextArea" {
+                        input_el = Some(el);
+                    }
                 }
-            } else {
-                if ct == 50004
-                    && aid == "chat_input_field"
-                    && cls == "mmui::ChatInputField"
-                    && uia::normalize_chat_name(&nm).eq_ignore_ascii_case(&cmd.chat_name)
-                {
-                    input_el = Some(el.clone());
+            } else if ct == 50004 {
+                let cls = el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default();
+                let aid = el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default();
+                if aid == "chat_input_field" && cls == "mmui::ChatInputField" {
+                    let nm = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                    if uia::normalize_chat_name(&nm).eq_ignore_ascii_case(&cmd.chat_name) {
+                        input_el = Some(el.clone());
+                    }
                 }
-                if ct == 50000 && cls == "mmui::XOutlineButton" && nm == "傳送" {
-                    send_btn_el = Some(el);
+            } else if ct == 50000 {
+                let cls = el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default();
+                if cls == "mmui::XOutlineButton" {
+                    let nm = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                    if nm == "傳送" {
+                        send_btn_el = Some(el);
+                    }
                 }
             }
         }
@@ -1077,7 +1090,7 @@ fn execute_live_send(cmd: &SendCommand, line_send_key: &str) -> (&'static str, S
             .is_empty();
         let mut seen_msg = false;
         if let Ok(arr2) = root_el.FindAll(TreeScope_Descendants, &true_cond) {
-            let n2 = arr2.Length().unwrap_or(0).min(2_000);
+            let n2 = arr2.Length().unwrap_or(0).min(10_000);
             for i in 0..n2 {
                 let Ok(el) = arr2.GetElement(i) else { continue; };
                 let ct = el.CurrentControlType().map(|c| c.0 as u32).unwrap_or(0);
