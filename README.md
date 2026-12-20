@@ -13,6 +13,10 @@
 | 2026-12-20 | v0.4.1 | 詐騙自動回覆規則：邀請加入群組／換群類詐騙訊息，`approved_by=user_rule_scam_warning` 授權自動回覆「是詐騙訊息 [From Muse AI]」，同一波只回一次；`send_allow_scam_warning_rule` 開關預設關閉，需 User 在 `.env` 開啟後才啟用（目前尚未開啟）；支援引用原訊息回覆 `quote_text` |
 | 2026-12-20 | v0.3.0 實機測通 | daemon v0.3.0 正式收集（103 則：LINE 95、WeChat 8，read_errors=0）；雲端 Muse 每 5 分鐘經配對裝置 `files.read` 讀新增段，匯入前做上下文 review（同聊天室最近 8 則）把建議回復預填 SNS 專區訊息框；User 按送出後 Muse `files.write` 寫 `outbox/send-queue/*.json`，daemon 防送錯檢查後代發，2026-12-20 18:22 回報 `status=sent` 並回讀確認，全鏈路驗證完成；PC 離線時本輪跳過、游標不前進，上線後自動補讀 |
 
+## 雲端 Muse × 本機 AI 檔案橋接
+
+雲端 Muse 與本機 AI 透過本機 `bridge/` 檔案溝通，不用 User 傳話：雲端寫任務到 `bridge/tasks/`，本機 AI 執行後寫回報到 `bridge/reports/` 並更新 `bridge/notify.json`，雲端每 5 分鐘檢查通知後驗收。細節見 [`docs/agent-bridge.md`](docs/agent-bridge.md)。
+
 ## 使用者情境故事：訊息很多，重要的卻漏回
 
 ### 問題
