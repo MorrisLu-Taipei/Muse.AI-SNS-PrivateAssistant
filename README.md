@@ -91,6 +91,9 @@ flowchart TB
 | Muse → state/ | 只寫已讀 / 待回 / 已回復狀態，不回寫 events/ |
 | 本機 → Muse AI | 只送經 PII 遮罩的白名單欄位；OTP / 密碼 / 卡號 / 身分證不送 |
 | GitHub | 只放程式碼，不放聊天原文、不當中繼 |
+
+> **本機互通（已實機驗證）**：Muse Windows App 把 User PC 配對成裝置，雲端 Muse 透過配對裝置的 `files.read` 直接唯讀本機 `inbox/events/` 與 `inbox/status/`（不改 events/、不讀 `.env`）。不需要 Webhook、不需要手動上傳、不需要 GitHub 中繼。2026-12-20 實測讀到 79 則（LINE 76、WeChat 3，`pii_redacted=true` 1 則），SNS 專區 TODO 已產生。詳見 `review/10_MUSE_LOCAL_INTEROP.md`。
+
 | 發送 | daemon 與 Muse 都不代發 LINE / WeChat，User 自己回 |
 
 ## 作業流程圖

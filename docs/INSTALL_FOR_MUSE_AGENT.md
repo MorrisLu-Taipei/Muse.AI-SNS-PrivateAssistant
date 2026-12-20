@@ -78,3 +78,14 @@
 4. SNS 專區只綁 127.0.0.1、防 XSS（禁 innerHTML 直出）、唯讀顯示非機密參數與健康燈號。
 5. 有任何修改或回覆請透過 review/ 另開新檔並用一般 commit 推送（不要 force-push）。
 ```
+
+
+## 本機互通：Muse 怎麼讀 inbox（已實機驗證）
+
+Muse Windows App 會把 User PC 配對成裝置；雲端 Muse 透過配對裝置的
+`files.read` 直接唯讀本機 `inbox/events/` 與 `inbox/status/config-summary.json`
+（不修改 events/、不讀 `.env`）。**不需要 Webhook、不需要手動上傳、
+不需要 GitHub 中繼**；本機 Agent 只要回報本機絕對路徑即可，不要貼聊天原文到公開管道。
+2026-12-20 實測：79 則（LINE 76、WeChat 3，`pii_redacted=true` 1 則），
+SNS 專區 TODO 已產生。詳見 `review/10_MUSE_LOCAL_INTEROP.md`。
+若讀不到，先檢查 Windows App 在線與 Settings → File system access，不要改用 Webhook/GitHub 繞過。

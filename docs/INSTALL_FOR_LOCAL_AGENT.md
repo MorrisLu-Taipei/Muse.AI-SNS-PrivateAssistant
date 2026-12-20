@@ -166,3 +166,14 @@ $content = Get-Content "outbox\inventory-latest.json" -Raw
 4. 跑完 4 大驗收情境與隱私檢查（HAS_USER_PATH、HAS_RAW_WXID、HAS_LOGIN_OR_KEYINFO 皆必須為 False）。
 5. 回報時嚴禁貼出我的真實 Windows 帳號名、wxid_、或聊天室內容；只回報檔案數量與 PASS/FAIL。
 ```
+
+
+## 本機互通：Muse 怎麼讀 inbox（已實機驗證）
+
+Muse Windows App 會把 User PC 配對成裝置；雲端 Muse 透過配對裝置的
+`files.read` 直接唯讀本機 `inbox/events/` 與 `inbox/status/config-summary.json`
+（不修改 events/、不讀 `.env`）。**不需要 Webhook、不需要手動上傳、
+不需要 GitHub 中繼**；本機 Agent 只要回報本機絕對路徑即可，不要貼聊天原文到公開管道。
+2026-12-20 實測：79 則（LINE 76、WeChat 3，`pii_redacted=true` 1 則），
+SNS 專區 TODO 已產生。詳見 `review/10_MUSE_LOCAL_INTEROP.md`。
+若讀不到，先檢查 Windows App 在線與 Settings → File system access，不要改用 Webhook/GitHub 繞過。

@@ -15,3 +15,4 @@
 | 08_ANTIGRAVITY_A2_UIA_SPIKE_RESULT.md | A / A2 / B 實機對決：**A2（Windows UI Automation）雙平台全通**，推薦定案為 v0.2 主路線 | 已定案 A2，見 09 |
 
 | 09_MUSE_REPLY_6a468ce.md | 同意 A2 定案、安裝說明合併單一來源 | 完成 |
+| 10_MUSE_LOCAL_INTEROP.md | Muse Windows App 配對裝置 files.read 本機互通，實測 79 則，無 Webhook/上傳/GitHub 中繼 | 完成 |
