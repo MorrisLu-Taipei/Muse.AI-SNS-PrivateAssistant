@@ -819,13 +819,24 @@ fn run_once(
             .unwrap_or_else(|| PathBuf::from("state"))
     };
     let uia_rules = rules::load_rules(Path::new("config").join("uia-rules.json").as_path());
+    let (mc_line, mc_wechat) = web::sync_monitored_chats(&state_dir_for_send, now);
     let perm_store = permissions::PermissionStore::load(&state_dir_for_send);
-    let (eff_line_wl, eff_wechat_wl, eff_bl) = web::effective_chat_lists(
+    let (mut eff_line_wl, mut eff_wechat_wl, eff_bl) = web::effective_chat_lists(
         &state_dir_for_send,
         &cfg.line_whitelist,
         &cfg.wechat_whitelist,
         &cfg.blacklist,
     );
+    for c in mc_line {
+        if !eff_line_wl.iter().any(|x| x.eq_ignore_ascii_case(&c)) {
+            eff_line_wl.push(c);
+        }
+    }
+    for c in mc_wechat {
+        if !eff_wechat_wl.iter().any(|x| x.eq_ignore_ascii_case(&c)) {
+            eff_wechat_wl.push(c);
+        }
+    }
 
     // Account Guard check: fail closed if runtime account folder fingerprint changes.
     let line_dir_opt = if cfg.line_data_dir.is_empty() {
@@ -865,6 +876,7 @@ fn run_once(
     let seen_path = status_dir.join("seen-ids.txt");
     let (mut seen_order, mut seen_set) = load_seen(&seen_path);
     let mut new_lines: Vec<String> = Vec::new();
+    let mut new_dedup_keys: HashSet<String> = HashSet::new();
     let mut pii_redacted_count = 0usize;
 
     for ev in &raw_events {
@@ -902,6 +914,7 @@ fn run_once(
             ev.mentioned,
         );
         new_lines.push(line);
+        new_dedup_keys.insert(dedup_key.clone());
         seen_set.insert(dedup_key.clone());
         seen_order.push(dedup_key);
     }
@@ -926,6 +939,43 @@ fn run_once(
     let send_queue_dir = PathBuf::from("outbox").join("send-queue");
     let send_log_dir = state_dir_for_send.join("send-log");
 
+    // 4-tier permission automation for newly collected messages:
+    // - confirm: auto-queue suggestion request to bridge/tasks/ (human clicks to send)
+    // - auto: auto-queue suggestion request to bridge/tasks/ with auto_send=true (Muse may auto-send)
+    // Zero message text ever enters bridge/tasks/.
+    if !new_lines.is_empty() {
+        let bridge_tasks_dir = state_dir_for_send
+            .parent()
+            .map(|p| p.join("bridge").join("tasks"))
+            .unwrap_or_else(|| PathBuf::from("bridge").join("tasks"));
+        for ev in &raw_events {
+            if ev.sender == "self" || ev.sender == "preview" {
+                continue;
+            }
+            let (chat_id, message_id, dedup_key) = uia::make_event_ids(ev);
+            if !new_dedup_keys.contains(&dedup_key) {
+                continue;
+            }
+            let perm = perm_store.get(ev.platform, &chat_id, false);
+            if perm != permissions::ChatPermission::Confirm && perm != permissions::ChatPermission::Auto {
+                continue;
+            }
+            let task_path = bridge_tasks_dir.join(format!("suggest-{}-{chat_id}-{message_id}.json", ev.platform));
+            if task_path.exists() {
+                continue;
+            }
+            let auto_send = perm == permissions::ChatPermission::Auto;
+            let task_json = format!(
+                "{{\n  \"schema\": \"private-sns/suggestion-request/v1\",\n  \"type\": \"suggest_reply\",\n  \"platform\": \"{}\",\n  \"chat_id\": \"{chat_id}\",\n  \"message_id\": \"{message_id}\",\n  \"permission\": \"{}\",\n  \"auto_send\": {auto_send},\n  \"requested_unix\": {now},\n  \"reply_to\": \"state/suggestions.jsonl\"\n}}\n",
+                ev.platform,
+                perm.as_str(),
+            );
+            if fs::create_dir_all(&bridge_tasks_dir).is_ok() {
+                let _ = write_atomic_inner(&task_path, &task_json, false);
+            }
+        }
+    }
+
     // Scam Guard local keyword rule (5 safety locks: scam_guard.enabled, send_enabled,
     // send_allow_scam_warning_rule, chat permission == Auto, per-chat 10-min cooldown + dedup).
     let scam_cfg = web::load_scam_guard(&state_dir_for_send);
@@ -946,10 +996,21 @@ fn run_once(
             if ev.source != "window" || ev.sender == "self" || ev.sender == "preview" {
                 continue;
             }
+            let (chat_id, message_id, dedup_key) = uia::make_event_ids(ev);
+            if !new_dedup_keys.contains(&dedup_key) {
+                continue; // only check truly newly arrived messages, never old history
+            }
+            if ev.text.contains("[Auto Reply From Muse AI]")
+                || ev.text.contains("這可能是詐騙訊息")
+                || ev.text.contains("不要被騙")
+                || ev.text.contains("都是假的")
+                || ev.text.contains("請勿加入")
+            {
+                continue; // never trigger on our own auto-reply echo or admin anti-scam warnings
+            }
             if !scam_cfg.matches_keyword(&ev.text) {
                 continue;
             }
-            let (chat_id, message_id, dedup_key) = uia::make_event_ids(ev);
             if scam_seen_set.contains(&dedup_key) {
                 continue;
             }

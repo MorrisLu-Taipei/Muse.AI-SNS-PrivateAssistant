@@ -11,7 +11,7 @@ pub const AUTHOR_URL: &str = "https://morrislu-ai.tigerai.workers.dev/";
 pub fn run_tray(
     cfg: crate::Config,
     run_fn: fn(&crate::Config, &mut crate::sender::RateLimiter, bool) -> Result<std::path::PathBuf, String>,
-    ui_url: Option<String>,
+    _ui_url: Option<String>,
 ) -> std::process::ExitCode {
     use std::process::ExitCode;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,7 +49,6 @@ pub fn run_tray(
     const ID_STOP: usize = 1002;
     const ID_AUTHOR: usize = 1003;
     const ID_EXIT: usize = 1004;
-    const ID_OPEN_UI: usize = 1005;
     const ID_SEND_PAUSE: usize = 1006;
 
     struct TrayState {
@@ -57,7 +56,6 @@ pub fn run_tray(
         send_paused: Arc<AtomicBool>,
         quit: Arc<AtomicBool>,
         hicon_raw: isize,
-        ui_url: Option<String>,
     }
 
     fn set_tip(
@@ -133,8 +131,6 @@ pub fn run_tray(
                         } else {
                             MF_STRING | MF_GRAYED
                         };
-                        let _ = AppendMenuW(menu, MF_STRING, ID_OPEN_UI, w!("打開 SNS 專區"));
-                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                         let _ = AppendMenuW(menu, start_flags, ID_START, w!("啟動"));
                         let _ = AppendMenuW(menu, stop_flags, ID_STOP, w!("停止"));
                         let pause_label = if is_send_paused {
@@ -189,13 +185,6 @@ pub fn run_tray(
                                     "Muse.AI SNS Daemon（已停止）",
                                     NIM_MODIFY,
                                 );
-                            }
-                        }
-                    }
-                    ID_OPEN_UI => {
-                        if let Ok(g) = TRAY_STATE.lock() {
-                            if let Some(url) = g.as_ref().and_then(|s| s.ui_url.as_deref()) {
-                                open_url(url);
                             }
                         }
                     }
@@ -305,7 +294,6 @@ pub fn run_tray(
             send_paused,
             quit,
             hicon_raw: hicon.0 as isize,
-            ui_url,
         });
     }
     unsafe {

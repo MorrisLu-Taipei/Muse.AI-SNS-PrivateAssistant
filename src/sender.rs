@@ -252,12 +252,13 @@ pub fn validate_command(
     let approved_by = extract_json_str(raw_json, "approved_by").unwrap_or_default();
     let approved_ok = approved_by == "user_click"
         || approved_by == "mcp_auto_permission"
+        || approved_by == "muse_auto_permission"
         || (allow_scam_warning_rule && approved_by == "user_rule_scam_warning");
     if !approved_ok {
         let (code, msg) = if approved_by == "user_rule_scam_warning" {
             ("permission_approval_required", "user_rule_scam_warning 未開啟（需設 SEND_ALLOW_SCAM_WARNING_RULE=true）")
         } else {
-            ("permission_approval_required", "approved_by 必須為 user_click（或已授權之 user_rule_scam_warning / auto 權限 mcp_auto_permission）")
+            ("permission_approval_required", "approved_by 必須為 user_click（或已授權之 user_rule_scam_warning / auto 權限 mcp_auto_permission / muse_auto_permission）")
         };
         return Err((Some(cid), RejectReason::Invalid(code, msg)));
     }
@@ -330,6 +331,7 @@ fn write_send_log(
     status: &str,
     error_code: &str,
     reason: &str,
+    attempts: usize,
     now_unix: u64,
 ) -> Result<(), String> {
     fs::create_dir_all(log_dir).map_err(|e| format!("無法建立 send-log: {e}"))?;
@@ -340,7 +342,7 @@ fn write_send_log(
     };
     let path = log_dir.join(format!("{safe_id}.json"));
     let json = format!(
-        "{{\n  \"schema\": \"private-sns/send-log/v1\",\n  \"command_id\": \"{}\",\n  \"platform\": \"{}\",\n  \"chat_id\": \"{}\",\n  \"approved_by\": \"{}\",\n  \"approved_at\": \"{}\",\n  \"processed_at_unix\": {now_unix},\n  \"status\": \"{}\",\n  \"error_code\": \"{}\",\n  \"reason\": \"{}\",\n  \"text_sha256\": \"{}\",\n  \"text_len\": {text_len}\n}}\n",
+        "{{\n  \"schema\": \"private-sns/send-log/v1\",\n  \"command_id\": \"{}\",\n  \"platform\": \"{}\",\n  \"chat_id\": \"{}\",\n  \"approved_by\": \"{}\",\n  \"approved_at\": \"{}\",\n  \"processed_at_unix\": {now_unix},\n  \"status\": \"{}\",\n  \"error_code\": \"{}\",\n  \"attempts\": {attempts},\n  \"reason\": \"{}\",\n  \"text_sha256\": \"{}\",\n  \"text_len\": {text_len}\n}}\n",
         crate::json_escape(command_id),
         crate::json_escape(platform),
         crate::json_escape(chat_id),
@@ -353,6 +355,69 @@ fn write_send_log(
     );
     let _ = crate::write_atomic_inner(&path, &json, false)?;
     Ok(())
+}
+
+fn is_retryable_error(error_code: &str) -> bool {
+    matches!(
+        error_code,
+        "reply_menu_not_found"
+            | "focus_lost"
+            | "user_active_busy"
+            | "chat_not_open"
+            | "send_target_mismatch"
+            | "input_not_found"
+            | "quote_not_found"
+    )
+}
+
+fn classify_error_code(status: &str, reason: &str) -> &'static str {
+    match status {
+        "sent" | "dry_run_ok" => "",
+        "unknown" => "unknown_delivery",
+        _ if reason.starts_with("window_not_found:") => "window_not_found",
+        _ if reason.starts_with("chat_not_open:") => "chat_not_open",
+        _ if reason.starts_with("input_not_found:") => "input_not_found",
+        _ if reason.starts_with("ambiguous_window:") => "send_target_mismatch",
+        _ if reason.contains("找不到右鍵選單") => "reply_menu_not_found",
+        _ if reason.contains("quote_text 找不到") || reason.contains("quote_text 目標訊息") => "quote_not_found",
+        _ if reason.contains("焦點或內容雙鎖失敗") => "focus_lost",
+        _ if reason.contains("使用者操作中") => "user_active_busy",
+        _ if reason.contains("找不到目標") || reason.contains("多個同名") => "send_target_mismatch",
+        _ => "invalid_command",
+    }
+}
+
+fn escalate_send_failure(
+    log_dir: &Path,
+    cmd: &SendCommand,
+    error_code: &str,
+    reason: &str,
+    attempts: usize,
+    now_unix: u64,
+) {
+    let Some(root) = log_dir.parent().and_then(|p| p.parent()) else {
+        return;
+    };
+    let reports_dir = root.join("bridge").join("reports");
+    let _ = fs::create_dir_all(&reports_dir);
+    let safe_id = if is_safe_id(&cmd.command_id) {
+        cmd.command_id.as_str()
+    } else {
+        "unknown"
+    };
+    let report_rel = format!("bridge/reports/send-failed-{safe_id}.md");
+    let report_body = format!(
+        "# 代發連續失敗通知：{safe_id}\n\n- 平台：`{}`\n- chat_id：`{}`\n- 嘗試次數：{attempts}\n- 最後 error_code：`{error_code}`\n- 原因：{}\n- 時間（unix）：`{now_unix}`\n- 備註：確定未送出（非 unknown）；請雲端 Muse 通知 User 人工處理。\n",
+        cmd.platform,
+        cmd.chat_id,
+        reason,
+    );
+    let _ = crate::write_atomic_inner(&root.join(&report_rel), &report_body, false);
+    let ts_iso = crate::mcp::format_rfc3339_utc(now_unix);
+    let notify = format!(
+        "{{\n  \"updated_at\": \"{ts_iso}\",\n  \"version\": \"send-failed\",\n  \"summary\": \"Send command {safe_id} aborted after {attempts} attempts ({error_code}); please notify user.\",\n  \"report\": \"{report_rel}\"\n}}\n"
+    );
+    let _ = crate::write_atomic_inner(&root.join("bridge").join("notify.json"), &notify, false);
 }
 
 /// Process pending send commands in `outbox/send-queue/` (one at a time).
@@ -433,7 +498,7 @@ pub fn process_send_queue(
                 };
                 // Never silently drop a rejected command: fall back to safe filename stem!
                 let log_id = maybe_id.or(file_stem).unwrap_or_else(|| format!("unknown-{now}"));
-                let _ = write_send_log(log_dir, &log_id, "", "", "", "", "", 0, st, code, msg, now);
+                let _ = write_send_log(log_dir, &log_id, "", "", "", "", "", 0, st, code, msg, 1, now);
                 eprintln!("警告: 代發指令 {log_id} 被拒絕（{st}/{code}）: {msg}");
                 processed += 1;
                 continue;
@@ -454,25 +519,29 @@ pub fn process_send_queue(
                 "aborted",
                 "account_mismatch",
                 "偵測到帳號切換或指紋未驗證，已自動停送，請於 Dashboard 確認帳號或重啟",
+                1,
                 now,
             );
             processed += 1;
             continue;
         }
 
-        // Enforce 4-tier chat permission (default: Read — Wait: preserve explicit user_click
-        // compatibility only when permission is Confirm or Auto; Hidden/Read always block!).
+        // Enforce 4-tier chat permission:
+        // - hidden: 不讀不顯示（禁止代發）
+        // - read: 只讀提醒，不代發
+        // - confirm: 產生建議，你按送出才代發（只接受 user_click / 已授權 scam rule）
+        // - auto: 自動產生建議、自動送出，不需要你按（接受 user_click / muse_auto_permission / mcp_auto_permission）
         let perm = perms.get(&cmd.platform, &cmd.chat_id, false);
         let perm_err: Option<(&'static str, &'static str)> = match perm {
             crate::permissions::ChatPermission::Hidden => {
-                Some(("permission_hidden", "聊天室權限為 hidden，禁止代發"))
+                Some(("permission_hidden", "聊天室權限為 hidden（不讀不顯示），禁止代發"))
             }
             crate::permissions::ChatPermission::Read => {
-                Some(("permission_read_only", "聊天室權限為 read（預設唯讀），請於 Dashboard 改為 confirm 或 auto"))
+                Some(("permission_read_only", "聊天室權限為 read（只讀提醒，不代發），請於 Dashboard 改為 confirm 或 auto"))
             }
             crate::permissions::ChatPermission::Confirm => {
-                if cmd.approved_by == "mcp_auto_permission" {
-                    Some(("permission_approval_required", "聊天室權限為 confirm，MCP 不得自動代發"))
+                if cmd.approved_by == "mcp_auto_permission" || cmd.approved_by == "muse_auto_permission" {
+                    Some(("permission_approval_required", "聊天室權限為 confirm，需你按送出才代發"))
                 } else {
                     None
                 }
@@ -492,6 +561,7 @@ pub fn process_send_queue(
                 "aborted",
                 code,
                 msg,
+                1,
                 now,
             );
             processed += 1;
@@ -512,6 +582,7 @@ pub fn process_send_queue(
                 "aborted",
                 "approval_cancelled",
                 "使用者已取消",
+                1,
                 now,
             );
             processed += 1;
@@ -524,19 +595,30 @@ pub fn process_send_queue(
             continue;
         }
 
-        let (status, reason) = if send_cfg.dry_run {
+        let mut attempts = 1usize;
+        let (mut status, mut reason) = if send_cfg.dry_run {
             dry_run_check(&cmd)
         } else {
             limiter.record(&chat_key, now);
             execute_live_send(&cmd, &send_cfg.line_send_key)
         };
+        let mut error_code = classify_error_code(status, &reason);
 
-        let error_code = match status {
-            "sent" | "dry_run_ok" => "",
-            "unknown" => "unknown_delivery",
-            _ if reason.contains("找不到目標") || reason.contains("多個同名") => "send_target_mismatch",
-            _ => "invalid_command",
-        };
+        // Retry up to 3 total attempts ONLY when definitively NOT sent (never retry "unknown"!).
+        if !send_cfg.dry_run && status == "aborted" && is_retryable_error(error_code) {
+            while attempts < 3 {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                attempts += 1;
+                let (st2, rs2) = execute_live_send(&cmd, &send_cfg.line_send_key);
+                status = st2;
+                reason = rs2;
+                error_code = classify_error_code(status, &reason);
+                if status == "sent" || status == "unknown" || !is_retryable_error(error_code) {
+                    break;
+                }
+            }
+        }
+
         if status == "unknown" {
             unknown += 1;
         }
@@ -552,8 +634,12 @@ pub fn process_send_queue(
             status,
             error_code,
             &reason,
+            attempts,
             now,
         );
+        if !send_cfg.dry_run && status == "aborted" && attempts >= 3 {
+            escalate_send_failure(log_dir, &cmd, error_code, &reason, attempts, now);
+        }
         processed += 1;
     }
 
@@ -648,13 +734,12 @@ fn locate_target_input(
     struct Ctx {
         platform: String,
         hwnds: Vec<HWND>,
+        hidden_main_hwnds: Vec<HWND>,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut Ctx);
-        if !IsWindowVisible(hwnd).as_bool() {
-            return BOOL(1);
-        }
+        let visible = IsWindowVisible(hwnd).as_bool();
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         if pid == 0 {
@@ -681,7 +766,22 @@ fn locate_target_input(
             exe == "weixin.exe" || exe == "wechat.exe"
         };
         if hit {
-            ctx.hwnds.push(hwnd);
+            if visible {
+                ctx.hwnds.push(hwnd);
+            } else {
+                use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowTextW};
+                let mut cb = [0u16; 128];
+                let cl = GetClassNameW(hwnd, &mut cb);
+                let cls = if cl > 0 { String::from_utf16_lossy(&cb[..cl as usize]) } else { String::new() };
+                let mut tb = [0u16; 128];
+                let tl = GetWindowTextW(hwnd, &mut tb);
+                let title = if tl > 0 { String::from_utf16_lossy(&tb[..tl as usize]) } else { String::new() };
+                let is_hidden_main = (ctx.platform == "line" && cls.contains("QWindowIcon") && title == "LINE")
+                    || (ctx.platform == "wechat" && (title.contains("微信") || title.eq_ignore_ascii_case("WeChat")));
+                if is_hidden_main {
+                    ctx.hidden_main_hwnds.push(hwnd);
+                }
+            }
         }
         BOOL(1)
     }
@@ -689,11 +789,18 @@ fn locate_target_input(
     let mut ctx = Ctx {
         platform: platform.to_string(),
         hwnds: Vec::new(),
+        hidden_main_hwnds: Vec::new(),
     };
 
     unsafe {
         let did_init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));
+        if ctx.hwnds.is_empty() && ctx.hidden_main_hwnds.is_empty() {
+            if did_init {
+                CoUninitialize();
+            }
+            return Err("window_not_found: 找不到目標程式主視窗（可能未啟動）".to_string());
+        }
         let auto_res: Result<IUIAutomation, _> =
             CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER);
         let automation = match auto_res {
@@ -709,73 +816,142 @@ fn locate_target_input(
             .CreateTrueCondition()
             .map_err(|e| format!("UIA CreateTrueCondition 失敗: {e}"))?;
 
-        let mut matched: Vec<(HWND, usize)> = Vec::new();
-        for hwnd in ctx.hwnds {
-            let Ok(root_el) = automation.ElementFromHandle(hwnd) else {
-                continue;
-            };
-            let Ok(arr) = root_el.FindAll(TreeScope_Descendants, &true_cond) else {
-                continue;
-            };
-            let Ok(len) = arr.Length() else {
-                continue;
-            };
-            let mut header_ok = false;
-            let mut input_len: Option<usize> = None;
-            // LINE's left sidebar can easily exceed 2,000 UIA elements, placing the
-            // active chat header and input box past index 2,000.
-            let max = len.min(10_000);
-            for i in 0..max {
-                let Ok(el) = arr.GetElement(i) else { continue; };
-                let ct = el.CurrentControlType().map(|c| c.0 as u32).unwrap_or(0);
+        struct ScanResult {
+            matched: Vec<(HWND, usize)>,
+            saw_header: bool,
+            saw_input: bool,
+            active_headers: Vec<String>,
+            sidebar_hits: Vec<windows::Win32::UI::Accessibility::IUIAutomationElement>,
+        }
+        let scan_windows = |auto: &IUIAutomation, hwnds: &[HWND]| -> ScanResult {
+            let mut matched: Vec<(HWND, usize)> = Vec::new();
+            let mut saw_header = false;
+            let mut saw_input = false;
+            let mut active_headers: Vec<String> = Vec::new();
+            let mut sidebar_hits: Vec<windows::Win32::UI::Accessibility::IUIAutomationElement> = Vec::new();
+            for &hwnd in hwnds {
+                let Ok(root_el) = auto.ElementFromHandle(hwnd) else {
+                    continue;
+                };
+                let Ok(arr) = root_el.FindAll(TreeScope_Descendants, &true_cond) else {
+                    continue;
+                };
+                let Ok(len) = arr.Length() else {
+                    continue;
+                };
+                let mut header_ok = false;
+                let mut input_len: Option<usize> = None;
+                let max = len.min(10_000);
+                for i in 0..max {
+                    let Ok(el) = arr.GetElement(i) else { continue; };
+                    let ct = el.CurrentControlType().map(|c| c.0 as u32).unwrap_or(0);
 
-                if platform == "line" {
-                    if ct == 50000 {
-                        let nm = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
-                        if uia::normalize_chat_name(&nm).eq_ignore_ascii_case(target_chat) {
-                            header_ok = true;
+                    if platform == "line" {
+                        if ct == 50000 {
+                            let cls = el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default();
+                            let nm = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                            if cls == "LcButton" {
+                                let norm = uia::normalize_chat_name(&nm);
+                                if norm.eq_ignore_ascii_case(target_chat) {
+                                    header_ok = true;
+                                } else if nm.contains(", ") && nm.contains('人') && !norm.is_empty() {
+                                    active_headers.push(norm);
+                                }
+                            } else if cls.is_empty() {
+                                let first_seg = nm.split(", ").next().unwrap_or("").trim();
+                                if uia::normalize_chat_name(first_seg).eq_ignore_ascii_case(target_chat) {
+                                    sidebar_hits.push(el);
+                                }
+                            }
+                        } else if ct == 50004 {
+                            let cls = el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default();
+                            if cls == "AutoSuggestTextArea" {
+                                saw_input = true;
+                                if let Ok(pat) = el.GetCurrentPattern(UIA_ValuePatternId) {
+                                    if let Ok(vp) = pat.cast::<IUIAutomationValuePattern>() {
+                                        let v = vp.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
+                                        input_len = Some(v.chars().count());
+                                    }
+                                }
+                            }
                         }
                     } else if ct == 50004 {
                         let cls = el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default();
-                        if cls == "AutoSuggestTextArea" {
-                            if let Ok(pat) = el.GetCurrentPattern(UIA_ValuePatternId) {
-                                if let Ok(vp) = pat.cast::<IUIAutomationValuePattern>() {
-                                    let v = vp.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
-                                    input_len = Some(v.chars().count());
+                        let aid = el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default();
+                        if aid == "chat_input_field" && cls == "mmui::ChatInputField" {
+                            let nm = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
+                            saw_input = true;
+                            if uia::normalize_chat_name(&nm).eq_ignore_ascii_case(target_chat) {
+                                header_ok = true;
+                                if let Ok(pat) = el.GetCurrentPattern(UIA_ValuePatternId) {
+                                    if let Ok(vp) = pat.cast::<IUIAutomationValuePattern>() {
+                                        let v = vp.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
+                                        input_len = Some(v.chars().count());
+                                    }
                                 }
-                            }
-                        }
-                    }
-                } else if ct == 50004 {
-                    let cls = el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default();
-                    let aid = el.CurrentAutomationId().map(|b| b.to_string()).unwrap_or_default();
-                    if aid == "chat_input_field" && cls == "mmui::ChatInputField" {
-                        let nm = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
-                        if uia::normalize_chat_name(&nm).eq_ignore_ascii_case(target_chat) {
-                            header_ok = true;
-                            if let Ok(pat) = el.GetCurrentPattern(UIA_ValuePatternId) {
-                                if let Ok(vp) = pat.cast::<IUIAutomationValuePattern>() {
-                                    let v = vp.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
-                                    input_len = Some(v.chars().count());
-                                }
+                            } else {
+                                active_headers.push(uia::normalize_chat_name(&nm));
                             }
                         }
                     }
                 }
+                if header_ok {
+                    saw_header = true;
+                    if let Some(ilen) = input_len {
+                        matched.push((hwnd, ilen));
+                    }
+                }
             }
-            if header_ok {
-                if let Some(ilen) = input_len {
-                    matched.push((hwnd, ilen));
+            ScanResult { matched, saw_header, saw_input, active_headers, sidebar_hits }
+        };
+
+        // Prefer already-visible windows (e.g. detached chat windows) FIRST so a hidden main window
+        // sitting in the system tray is never disturbed unnecessarily.
+        let mut scan = scan_windows(&automation, &ctx.hwnds);
+        if scan.matched.is_empty()
+            && !(platform == "line" && scan.sidebar_hits.len() == 1)
+            && !ctx.hidden_main_hwnds.is_empty()
+        {
+            use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_RESTORE, SW_SHOW};
+            for &hh in &ctx.hidden_main_hwnds {
+                let _ = ShowWindow(hh, SW_SHOW);
+                let _ = ShowWindow(hh, SW_RESTORE);
+                ctx.hwnds.push(hh);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(450));
+            scan = scan_windows(&automation, &ctx.hwnds);
+        }
+
+        // If LINE target chat isn't currently active, auto-click it ONLY when there is
+        // a strictly unique matching left-sidebar item, then re-verify header + input!
+        if scan.matched.is_empty() && platform == "line" && scan.sidebar_hits.len() == 1 {
+            use windows::Win32::UI::Accessibility::{IUIAutomationInvokePattern, UIA_InvokePatternId};
+            if let Ok(pat) = scan.sidebar_hits[0].GetCurrentPattern(UIA_InvokePatternId) {
+                if let Ok(inv) = pat.cast::<IUIAutomationInvokePattern>() {
+                    let _ = inv.Invoke();
+                    std::thread::sleep(std::time::Duration::from_millis(450));
+                    scan = scan_windows(&automation, &ctx.hwnds);
                 }
             }
         }
+        let ScanResult { matched, saw_header, saw_input, active_headers, .. } = scan;
+
         if did_init {
             CoUninitialize();
         }
         match matched.len() {
-            0 => Err("找不到目標聊天室視窗或輸入框".to_string()),
             1 => Ok(matched[0]),
-            _ => Err("找到多個同名目標聊天室視窗，安全中止".to_string()),
+            n if n > 1 => Err("ambiguous_window: 找到多個同名目標聊天室視窗，安全中止".to_string()),
+            _ if saw_header && !saw_input => Err("input_not_found: 已找到目標聊天室標題，但找不到輸入框（AutoSuggestTextArea / chat_input_field）".to_string()),
+            _ if !saw_header => {
+                let actual = if active_headers.is_empty() {
+                    "無".to_string()
+                } else {
+                    active_headers.join(" | ")
+                };
+                Err(format!("chat_not_open: 視窗標題不符（目前開啟: {actual}）"))
+            }
+            _ => Err("input_not_found: 找到目標聊天室視窗但無法讀取輸入框 ValuePattern".to_string()),
         }
     }
 }
@@ -885,6 +1061,61 @@ fn execute_live_send(cmd: &SendCommand, line_send_key: &str) -> (&'static str, S
         ok
     }
 
+    // Show a topmost, non-activating 3-second countdown popup (bottom-right) so the user
+    // gets a clear visual heads-up to pause mouse & keyboard before the daemon acts.
+    unsafe {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, GetSystemMetrics, PeekMessageW,
+            SetWindowTextW, ShowWindow, TranslateMessage, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
+            SW_SHOWNOACTIVATE, WINDOW_STYLE, WS_BORDER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+        };
+        const SS_CENTER: u32 = 0x0000_0001;
+        let sw = GetSystemMetrics(SM_CXSCREEN);
+        let sh = GetSystemMetrics(SM_CYSCREEN);
+        let width = 560i32;
+        let height = 140i32;
+        let x = ((sw - width) / 2).max(0);
+        let y = ((sh - height) / 2).max(0);
+        let plat_label = if cmd.platform == "wechat" { "WeChat" } else { "LINE" };
+        let initial = format!("\n\n【 Muse.AI 即將代發（{plat_label}）】\n\n3 秒後自動操作，請先暫停滑鼠與鍵盤…");
+        let wide_init: Vec<u16> = initial.encode_utf16().chain(std::iter::once(0)).collect();
+        let popup = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            PCWSTR(wide_init.as_ptr()),
+            WS_POPUP | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(SS_CENTER),
+            x,
+            y,
+            width,
+            height,
+            None,
+            None,
+            None,
+            None,
+        );
+        if let Ok(ph) = popup {
+            let _ = ShowWindow(ph, SW_SHOWNOACTIVATE);
+            for sec in (1..=3).rev() {
+                let msg = format!("\n\n【 Muse.AI 即將代發（{plat_label}）】\n\n{sec} 秒後自動操作，請先暫停滑鼠與鍵盤…");
+                let wide: Vec<u16> = msg.encode_utf16().chain(std::iter::once(0)).collect();
+                let _ = SetWindowTextW(ph, PCWSTR(wide.as_ptr()));
+                for _ in 0..20 {
+                    let mut wm = MSG::default();
+                    while PeekMessageW(&mut wm, ph, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&wm);
+                        DispatchMessageW(&wm);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            let _ = DestroyWindow(ph);
+        } else {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+    }
+
     let (target_hwnd, existing_len) = match locate_target_input(&cmd.platform, &cmd.chat_name) {
         Ok(x) => x,
         Err(reason) => return ("aborted", reason),
@@ -892,6 +1123,18 @@ fn execute_live_send(cmd: &SendCommand, line_send_key: &str) -> (&'static str, S
     if existing_len > 0 {
         return ("aborted", "輸入框不為空（保留使用者草稿）".to_string());
     }
+
+    struct RestoreFg(HWND);
+    impl Drop for RestoreFg {
+        fn drop(&mut self) {
+            if !self.0.0.is_null() {
+                unsafe {
+                    let _ = SetForegroundWindow(self.0);
+                }
+            }
+        }
+    }
+    let _restore_fg = RestoreFg(unsafe { GetForegroundWindow() });
 
     unsafe {
         let did_init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
@@ -1011,7 +1254,33 @@ fn execute_live_send(cmd: &SendCommand, line_send_key: &str) -> (&'static str, S
                 let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
             }
 
-            let mut quote_rects: Vec<RECT> = Vec::new();
+            // Locate the message list viewport rect (e.g. LINE's Qt6 LcListView) so we can
+            // both wheel-scroll off-screen messages into view AND avoid clicking headers/bars.
+            let mut win_r = RECT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(target_hwnd, &mut win_r);
+            let mut view_r = RECT {
+                left: win_r.left,
+                top: win_r.top + 80,
+                right: win_r.right,
+                bottom: win_r.bottom - 90,
+            };
+            for i in 0..len {
+                let Ok(el) = arr.GetElement(i) else { continue; };
+                let ct = el.CurrentControlType().map(|c| c.0 as u32).unwrap_or(0);
+                if cmd.platform == "line" && ct == 50008 {
+                    let cls = el.CurrentClassName().map(|b| b.to_string()).unwrap_or_default();
+                    if cls == "LcListView" {
+                        if let Ok(lr) = el.CurrentBoundingRectangle() {
+                            if lr.right - lr.left > 120 && lr.bottom - lr.top > 120 {
+                                view_r = lr;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut quote_els: Vec<(i32, windows::Win32::UI::Accessibility::IUIAutomationElement)> = Vec::new();
             for i in 0..len {
                 let Ok(el) = arr.GetElement(i) else { continue; };
                 let ct = el.CurrentControlType().map(|c| c.0 as u32).unwrap_or(0);
@@ -1020,27 +1289,115 @@ fn execute_live_send(cmd: &SendCommand, line_send_key: &str) -> (&'static str, S
                 {
                     let nm = el.CurrentName().map(|b| b.to_string()).unwrap_or_default();
                     if nm.contains(qt.as_str()) {
-                        if let Ok(r) = el.CurrentBoundingRectangle() {
-                            if r.right > r.left && r.bottom > r.top {
-                                quote_rects.push(r);
-                            }
-                        }
+                        let bottom = el.CurrentBoundingRectangle().map(|r| r.bottom).unwrap_or(i32::MIN);
+                        quote_els.push((bottom, el));
                     }
                 }
             }
-            if quote_rects.is_empty() {
+            if quote_els.is_empty() {
                 if did_init { CoUninitialize(); }
                 return ("aborted", "quote_text 找不到可見的目標訊息，中止（不誤發無引用回覆）".to_string());
             }
-            // Pick the newest (bottom-most) matching visible message if multiple appear
-            quote_rects.sort_by_key(|r| r.bottom);
-            let target_r = *quote_rects.last().unwrap();
-            let cx = (target_r.left + target_r.right) / 2;
-            let cy = (target_r.top + target_r.bottom) / 2;
-            click_mouse(cx, cy, true);
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            // Pick the newest (bottom-most) matching message and bring it into the visible list viewport.
+            // Qt6 LcListView items do not implement ScrollItemPattern, so fall back to MOUSEEVENTF_WHEEL.
+            quote_els.sort_by_key(|(b, _)| *b);
+            let target_el = &quote_els.last().unwrap().1;
+            {
+                use windows::Win32::UI::Accessibility::{
+                    IUIAutomationScrollItemPattern, UIA_ScrollItemPatternId,
+                };
+                if let Ok(sp) = target_el.GetCurrentPattern(UIA_ScrollItemPatternId) {
+                    if let Ok(sip) = sp.cast::<IUIAutomationScrollItemPattern>() {
+                        let _ = sip.ScrollIntoView();
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                }
+            }
+            let send_wheel = |x: i32, y: i32, delta: i32| {
+                use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_WHEEL;
+                let _ = SetCursorPos(x, y);
+                let inp = [INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: 0,
+                            dy: 0,
+                            mouseData: delta as u32,
+                            dwFlags: MOUSEEVENTF_WHEEL,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                }];
+                let _ = SendInput(&inp, std::mem::size_of::<INPUT>() as i32);
+            };
 
-            // Search visible top-level windows for Reply menu item ("回覆" / "Reply")
+            let list_cx = (view_r.left + view_r.right) / 2;
+            let list_cy = (view_r.top + view_r.bottom) / 2;
+            let vis_top = view_r.top + 12;
+            let vis_bot = view_r.bottom - 12;
+
+            let mut target_r = match target_el.CurrentBoundingRectangle() {
+                Ok(r) => r,
+                Err(_) => {
+                    if did_init { CoUninitialize(); }
+                    return ("aborted", "quote_text 找不到目標訊息座標，中止（不誤發無引用回覆）".to_string());
+                }
+            };
+            let mut stuck_count = 0usize;
+            for _step in 0..35 {
+                let overlap_top = target_r.top.max(vis_top);
+                let overlap_bot = target_r.bottom.min(vis_bot);
+                if target_r.right > target_r.left && overlap_bot - overlap_top >= 18 {
+                    break;
+                }
+                if GetForegroundWindow() != target_hwnd {
+                    break;
+                }
+                let t_cy = (target_r.top + target_r.bottom) / 2;
+                let dist = list_cy - t_cy; // >0 means target is ABOVE viewport -> wheel UP (+delta)
+                let notches = if dist.abs() > 600 { 4 } else if dist.abs() > 260 { 2 } else { 1 };
+                let delta = if dist >= 0 { 120 * notches } else { -120 * notches };
+                send_wheel(list_cx, list_cy, delta);
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                let Ok(new_r) = target_el.CurrentBoundingRectangle() else {
+                    break;
+                };
+                if new_r.top == target_r.top && new_r.bottom == target_r.bottom {
+                    stuck_count += 1;
+                    if stuck_count >= 3 {
+                        break;
+                    }
+                } else {
+                    stuck_count = 0;
+                }
+                target_r = new_r;
+            }
+
+            let overlap_top = target_r.top.max(vis_top);
+            let overlap_bot = target_r.bottom.min(vis_bot);
+            let cx = ((target_r.left.max(view_r.left + 8)) + (target_r.right.min(view_r.right - 8))) / 2;
+            let cy = (overlap_top + overlap_bot) / 2;
+            if target_r.right <= target_r.left
+                || target_r.bottom <= target_r.top
+                || overlap_bot - overlap_top < 14
+                || cx < view_r.left
+                || cx > view_r.right
+            {
+                if did_init { CoUninitialize(); }
+                return (
+                    "aborted",
+                    format!(
+                        "quote_text 目標訊息仍在視窗外（rect={}..{}, view={}..{}），中止（不誤發無引用回覆）",
+                        target_r.top, target_r.bottom, view_r.top, view_r.bottom
+                    ),
+                );
+            }
+            click_mouse(cx, cy, true);
+            std::thread::sleep(std::time::Duration::from_millis(350));
+
+            // Search BOTH target_hwnd descendants (Qt6 child menus like LcContextMenu) AND
+            // visible top-level popup windows (up to 60) for Reply menu item.
             struct MenuCtx { hwnds: Vec<HWND> }
             unsafe extern "system" fn enum_menu_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
                 let ctx = &mut *(lparam.0 as *mut MenuCtx);
@@ -1049,20 +1406,26 @@ fn execute_live_send(cmd: &SendCommand, line_send_key: &str) -> (&'static str, S
                 }
                 BOOL(1)
             }
+            let reply_rules = crate::rules::UiaRules::default();
             let mut mctx = MenuCtx { hwnds: Vec::new() };
             let _ = EnumWindows(Some(enum_menu_proc), LPARAM(&mut mctx as *mut MenuCtx as isize));
+            // Always check top-level popups first, then target_hwnd itself.
+            let mut search_hwnds: Vec<HWND> = mctx.hwnds.into_iter().take(60).collect();
+            if !search_hwnds.contains(&target_hwnd) {
+                search_hwnds.push(target_hwnd);
+            }
             let mut clicked_reply = false;
-            'outer: for mh in mctx.hwnds.into_iter().take(20) {
+            'outer: for mh in search_hwnds {
                 let Ok(mel) = automation.ElementFromHandle(mh) else { continue; };
                 let Ok(marr) = mel.FindAll(TreeScope_Descendants, &true_cond) else { continue; };
-                let mn = marr.Length().unwrap_or(0).min(80);
+                let mn = marr.Length().unwrap_or(0).min(if mh == target_hwnd { 2_500 } else { 120 });
                 for j in 0..mn {
                     let Ok(item) = marr.GetElement(j) else { continue; };
                     let ct = item.CurrentControlType().map(|c| c.0 as u32).unwrap_or(0);
-                    if ct == 50011 || ct == 50000 {
+                    if ct == 50011 || ct == 50000 || ct == 50007 || ct == 50020 {
                         let nm = item.CurrentName().map(|b| b.to_string()).unwrap_or_default();
                         let nt = nm.trim();
-                        if nt == "回覆" || nt == "引用" || nt.eq_ignore_ascii_case("Reply") || nt.eq_ignore_ascii_case("Quote") {
+                        if reply_rules.is_reply_menu_label(nt) || nt.starts_with("回覆") {
                             if let Ok(mr) = item.CurrentBoundingRectangle() {
                                 if mr.right > mr.left && mr.bottom > mr.top {
                                     click_mouse((mr.left + mr.right) / 2, (mr.top + mr.bottom) / 2, false);

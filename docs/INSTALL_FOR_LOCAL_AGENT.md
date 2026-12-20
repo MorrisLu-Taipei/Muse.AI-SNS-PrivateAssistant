@@ -161,7 +161,7 @@ $content = Get-Content "outbox\inventory-latest.json" -Raw
 請閱讀 https://github.com/MorrisLu-Taipei/Muse.AI-SNS-PrivateAssistant 的 docs/INSTALL_FOR_LOCAL_AGENT.md，
 依照 SOP 在這台 Windows PC 幫我安裝並驗證 v0.1 POC 盤點版：
 1. 免管理員權限安裝 rustup (x86_64-pc-windows-gnu)，不裝 VS Build Tools。
-2. 保持 DRY_RUN=true、白名單空白、WECHAT_DATA_DIR= 留空（讓程式自動偵測 WeChat 3.9/4.x/OneDrive）、零 token。
+2. 保持 DRY_RUN=true、白名單空白、WECHAT_DATA_DIR= 留空（讓程式自動偵測 WeChat 3.9/4.x/OneDrive）、零 token；要開啟正式監看前，先詢問使用者每個監看聊天室的 platform、chat_name、merge_name（該聊天室的顯示名稱）與 permission（hidden / read / confirm / auto）。
 3. 跑完 cargo check、cargo clippy -- -D warnings、cargo test、cargo build --release。
 4. 跑完 4 大驗收情境與隱私檢查（HAS_USER_PATH、HAS_RAW_WXID、HAS_LOGIN_OR_KEYINFO 皆必須為 False）。
 5. 回報時嚴禁貼出我的真實 Windows 帳號名、wxid_、或聊天室內容；只回報檔案數量與 PASS/FAIL。
@@ -210,4 +210,11 @@ SNS 專區 TODO 已產生。詳見 `review/10_MUSE_LOCAL_INTEROP.md`。
 - 不確定結果：`unknown_delivery`（對應 `status: "unknown"`）
 
 **嚴格規則**：凡回傳 `status: "unknown"`、`error_code: "unknown_delivery"` 或任何拒絕錯誤碼時，本機 AI Agent **不得自動重送**，亦不得換路徑繞過；請直接將 `error_code` 與原因回報 User。
+
+### 5. 監控聊天室最佳實踐：獨立聊天室視窗與實戰踩雷
+
+- 若 User 監控的社團／群組數量不多，建議**將每個要監控的聊天室從 LINE 主程式拉成獨立視窗**：
+  - 主視窗含約 `2,182+` 個 UIA 元素，獨立視窗僅約 `87` 個（**約輕量 25 倍**）。
+  - `src/uia.rs` 會逐一掃描所有可見視窗，多群可同時即時監控、不需切換側欄，且不影響 User 在主視窗私訊聊天。
+- 其他 Windows UIA 實測經驗（Qt6 `LcListView` 滾輪捲動、正中央 3 秒倒數提示、為何不用虛擬桌面、UTF-8 BOM、防誤判防護）已完整收錄於 [`lessons-learned-live-automation.md`](lessons-learned-live-automation.md)。
 

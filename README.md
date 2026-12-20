@@ -278,6 +278,7 @@ flowchart TD
 - `訊息格式-schema-v1.md` — inbox/events 與 state 格式
 - `docs/INSTALL_FOR_MUSE_AGENT.md` — 安裝說明 #1（給其他 Muse）
 - `docs/INSTALL_FOR_LOCAL_AGENT.md` — 安裝說明 #2（給本機 AI Agent）
+- `docs/lessons-learned-live-automation.md` — 實機踩雷與自動化經驗紀錄（獨立視窗、滾輪捲動、3 秒倒數提示、防誤判）
 - `docs/ai-agent-install-guide.md` — Windows 安裝與驗證 SOP（詳細版）
 - `系統流程圖.md` — 指向本 README（單一事實來源）
 

@@ -405,7 +405,7 @@ impl Default for ScamGuardConfig {
         Self {
             enabled: false,
             muse_judge: true,
-            reply_text: "這是可能詐騙訊息請勿加入或回復 From Muse.AI".to_string(),
+            reply_text: "這可能是詐騙訊息，請勿加入。由管理者上線後刪除 [Auto Reply From Muse AI]".to_string(),
             keywords: vec![
                 "提供 URL 要別人加入".to_string(),
                 "投資群".to_string(),
@@ -543,6 +543,128 @@ fn update_scam_guard(state_dir: &Path, body: &str) -> Result<String, String> {
     let saved = format!("{}\n", cfg.to_json());
     let _ = crate::write_atomic_inner(&state_dir.join("scam-guard.json"), &saved, false)?;
     Ok(cfg.to_json())
+}
+
+/// Sync Cloud Muse's `state/monitored-chats.json` (if present) into local effective
+/// chat lists, `state/chat-permissions.json`, `state/my-profile.json`, and write
+/// `state/monitored-chats-ack.json`. Returns `(line_chats, wechat_chats)` enabled.
+pub fn sync_monitored_chats(state_dir: &Path, now_unix: u64) -> (Vec<String>, Vec<String>) {
+    let p = state_dir.join("monitored-chats.json");
+    let Ok(raw) = fs::read_to_string(&p) else {
+        return (Vec::new(), Vec::new());
+    };
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    let updated_at = extract_json_str(text, "updated_at").unwrap_or_default();
+    let version = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("\"version\":"))
+        .and_then(|l| l.split(':').nth(1))
+        .and_then(|v| v.trim().trim_end_matches(',').parse::<u64>().ok())
+        .unwrap_or(0);
+
+    // Extract objects inside "chats": [ { ... }, ... ]
+    let mut line_wl = Vec::new();
+    let mut wechat_wl = Vec::new();
+    let mut merge_names = Vec::new();
+    let mut perm_updates: Vec<(String, String, crate::permissions::ChatPermission)> = Vec::new();
+
+    if let Some(pos) = text.find("\"chats\"") {
+        if let Some(open_arr) = text[pos..].find('[') {
+            let sub = &text[pos + open_arr + 1..];
+            let mut depth = 0i32;
+            let mut obj_start: Option<usize> = None;
+            let mut in_str = false;
+            let mut esc = false;
+            for (idx, ch) in sub.char_indices() {
+                if in_str {
+                    if esc { esc = false; }
+                    else if ch == '\\' { esc = true; }
+                    else if ch == '"' { in_str = false; }
+                    continue;
+                }
+                match ch {
+                    '"' => in_str = true,
+                    '{' => {
+                        if depth == 0 { obj_start = Some(idx); }
+                        depth += 1;
+                    }
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            if let Some(s) = obj_start.take() {
+                                let obj = &sub[s..=idx];
+                                let enabled = extract_json_bool(obj, "enabled").unwrap_or(true);
+                                if !enabled { continue; }
+                                let platform = extract_json_str(obj, "platform").unwrap_or_default().to_ascii_lowercase();
+                                let chat_name = extract_json_str(obj, "chat_name").unwrap_or_default().trim().to_string();
+                                let merge_name = extract_json_str(obj, "merge_name").unwrap_or_default().trim().to_string();
+                                let perm_str = extract_json_str(obj, "permission").unwrap_or_else(|| "read".to_string());
+                                if chat_name.is_empty() || (platform != "line" && platform != "wechat") {
+                                    continue;
+                                }
+                                let norm = crate::uia::normalize_chat_name(&chat_name);
+                                let chat_id = crate::uia::fnv1a_64_hex(&[&platform, &norm]);
+                                if platform == "line" {
+                                    if !line_wl.contains(&chat_name) { line_wl.push(chat_name.clone()); }
+                                } else if !wechat_wl.contains(&chat_name) {
+                                    wechat_wl.push(chat_name.clone());
+                                }
+                                if !merge_name.is_empty() && !merge_names.contains(&merge_name) {
+                                    merge_names.push(merge_name);
+                                }
+                                if let Some(perm) = crate::permissions::ChatPermission::parse(&perm_str) {
+                                    perm_updates.push((platform, chat_id, perm));
+                                }
+                            }
+                        }
+                    }
+                    ']' if depth == 0 => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Only rewrite permissions / my-profile / ack when version or updated_at changed.
+    let ack_path = state_dir.join("monitored-chats-ack.json");
+    let prev_ack = fs::read_to_string(&ack_path).unwrap_or_default();
+    let prev_updated = extract_json_str(&prev_ack, "source_updated_at").unwrap_or_default();
+    if prev_updated != updated_at || !ack_path.exists() {
+        let mut store = crate::permissions::PermissionStore::load(state_dir);
+        for (plat, cid, perm) in &perm_updates {
+            let _ = store.set(plat, cid, *perm);
+        }
+        let _ = store.save(state_dir);
+
+        if !merge_names.is_empty() {
+            let existing = fs::read_to_string(state_dir.join("my-profile.json")).unwrap_or_default();
+            let mut merged: Vec<String> = extract_json_str(&existing, "names")
+                .unwrap_or_default()
+                .split([',', '，', '\n'])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            for mn in &merge_names {
+                if !merged.iter().any(|x| x.eq_ignore_ascii_case(mn)) {
+                    merged.push(mn.clone());
+                }
+            }
+            let prof_json = format!(
+                "{{\n  \"schema\": \"private-sns/my-profile/v1\",\n  \"names\": \"{}\"\n}}\n",
+                crate::json_escape(&merged.join(","))
+            );
+            let _ = crate::write_atomic_inner(&state_dir.join("my-profile.json"), &prof_json, false);
+        }
+
+        let ack_json = format!(
+            "{{\n  \"schema\": \"private-sns/monitored-chats-ack/v1\",\n  \"version\": {version},\n  \"source_updated_at\": \"{}\",\n  \"synced_unix\": {now_unix},\n  \"count\": {},\n  \"ok\": true\n}}\n",
+            crate::json_escape(&updated_at),
+            line_wl.len() + wechat_wl.len(),
+        );
+        let _ = crate::write_atomic_inner(&ack_path, &ack_json, false);
+    }
+
+    (line_wl, wechat_wl)
 }
 
 fn load_chat_extra(state_dir: &Path) -> (Vec<String>, Vec<String>, Vec<String>) {
@@ -890,19 +1012,19 @@ const INDEX_HTML: &str = r##"<!doctype html>
   .plat-btn.active[data-platform="line"] { border-color:#06c755; background:#06c75522; color:#4ade80; }
   .plat-btn.active[data-platform="wechat"] { border-color:#07c160; background:#07c16022; color:#34d399; }
   .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; margin-bottom:10px; }
-  .card-head { display:flex; align-items:center; gap:6px 12px; flex-wrap:wrap; margin-bottom:10px; font-size:13px; color:var(--muted); }
-  .meta-group { display:inline-flex; align-items:center; gap:4px; }
+  .card-head { display:flex; align-items:center; gap:5px 10px; flex-wrap:wrap; margin-bottom:6px; font-size:10px; color:var(--muted); }
+  .meta-group { display:inline-flex; align-items:center; gap:3px; }
   .meta-group .m-val { color:var(--fg); font-weight:600; }
-  .msg-block { padding:10px 12px; border-radius:8px; background:#12151e; border:1px solid var(--line); margin-bottom:8px; }
+  .msg-block { padding:7px 10px; border-radius:7px; background:#12151e; border:1px solid var(--line); margin-bottom:6px; }
   .msg-block.ai { border-color:#e0a43b55; background:#e0a43b0d; }
-  .msg-label { font-size:11px; font-weight:700; letter-spacing:0.03em; color:var(--muted); margin-bottom:4px; }
+  .msg-label { font-size:10px; font-weight:700; letter-spacing:0.03em; color:var(--muted); margin-bottom:3px; }
   .msg-block.ai .msg-label { color:var(--accent); }
-  .card-body { white-space:pre-wrap; word-break:break-word; font-size:14px; line-height:1.55; margin:0; }
-  .quote-box { border-left:3px solid var(--accent); background:#ffffff0c; color:#cbd5e1; padding:6px 10px; border-radius:0 6px 6px 0; font-size:12.5px; line-height:1.5; margin:0 0 6px 0; }
+  .card-body { white-space:pre-wrap; word-break:break-word; font-size:10.5px; line-height:1.5; margin:0; }
+  .quote-box { border-left:3px solid var(--accent); background:#ffffff0c; color:#cbd5e1; padding:4px 8px; border-radius:0 6px 6px 0; font-size:10px; line-height:1.45; margin:0 0 4px 0; }
   .quote-box .q-author { color:var(--accent); font-weight:600; margin-right:4px; }
-  .msg-entry { padding:0 0 10px 0; margin:0 0 10px 0; border-bottom:1px dashed var(--line); }
+  .msg-entry { padding:0 0 6px 0; margin:0 0 6px 0; border-bottom:1px dashed var(--line); }
   .msg-entry:last-child { padding-bottom:0; margin-bottom:0; border-bottom:none; }
-  .reply-line { margin:0; white-space:pre-wrap; word-break:break-word; font-size:14px; line-height:1.65; color:var(--fg); }
+  .reply-line { margin:0; white-space:pre-wrap; word-break:break-word; font-size:10.5px; line-height:1.55; color:var(--fg); }
   .card-actions { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:10px; }
   .muted-hint { color:var(--muted); font-size:12px; }
   .kv { width:100%; border-collapse:collapse; }
@@ -924,7 +1046,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
   </div>
   <nav>
     <button id="tab-muse" class="active" data-tab="muse">Muse.AI 建議回覆訊息</button>
-    <button id="tab-todo" data-tab="todo">待回覆 TODO</button>
+    <button id="tab-todo" data-tab="todo">全部訊息</button>
     <button id="tab-done" data-tab="done">已回復 / 歷史</button>
     <button id="tab-perm" data-tab="perm">權限與安全</button>
     <button id="tab-cfg" data-tab="cfg">設定與健康狀態</button>
@@ -1306,13 +1428,13 @@ const INDEX_HTML: &str = r##"<!doctype html>
     const lineCnt = Number(cfg.line_whitelist_count || 0);
     const wechatCnt = Number(cfg.wechat_whitelist_count || 0);
     const groupCnt = lineCnt + wechatCnt;
-    const pending = deduped.filter(({ ev }) => statusOf(ev) === 'pending').length;
+    const pendingSug = deduped.filter(({ ev }) => permOf(ev.platform, ev.chat_id) !== 'hidden' && statusOf(ev) === 'pending' && state.suggestions[eventKey(ev)] && state.suggestions[eventKey(ev)].suggestion).length;
+    const totalVisible = deduped.filter(({ ev }) => permOf(ev.platform, ev.chat_id) !== 'hidden').length;
     const done = deduped.filter(({ ev }) => statusOf(ev) === 'done').length;
     const pii = deduped.filter(({ ev }) => ev.pii_redacted).length;
     const ageSec = cfg.last_run_unix ? Math.max(0, Math.floor(Date.now()/1000 - cfg.last_run_unix)) : null;
     const stale = ageSec !== null && cfg.read_interval_sec && ageSec > cfg.read_interval_sec * 2;
     const hasWarn = (cfg.read_errors > 0 || stale);
-    const modeText = `${cfg.dry_run ? 'DRY_RUN' : '正式 inbox'} / ${cfg.retention_days ?? '-'} 天`;
 
     const lead = el('div', 'status-item');
     lead.title = hasWarn ? 'Daemon 狀態：注意 / 異常' : 'Daemon 狀態：正常';
@@ -1325,10 +1447,9 @@ const INDEX_HTML: &str = r##"<!doctype html>
 
     const items = [
       ['加入聊天室', `${groupCnt}`, '', `LINE ${lineCnt} / WeChat ${wechatCnt}（含 1對1 與群組）`],
-      ['待回訊息', `${pending}`, pending > 0 ? 'warn' : 'ok', ''],
+      ['待回覆 / 全部訊息', `${pendingSug}/${totalVisible}`, pendingSug > 0 ? 'warn' : 'ok', '前數：已給建議待回覆；後數：監看聊天室全部訊息'],
       ['已回復', `${done}`, 'ok', ''],
-      ['已遮罩 PII', `${pii}`, '', ''],
-      ['模式 / 保留', modeText, '', modeText],
+      ['已遮罩 PII', `${pii}`, '', 'daemon 累計遮罩數'],
       ['上次同步', fmtCompactTime(cfg.last_run_unix), '', fmtUnix(cfg.last_run_unix)],
     ];
     for (const [label, val, cls, tip] of items) {
@@ -1479,7 +1600,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
     }
   }
 
-  function makeCard(group, st) {
+  function makeCard(group, st, isMonitorView) {
     const list = group.items;
     const primary = list[0];
     const { ev, cleaned } = primary;
@@ -1512,7 +1633,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
     const senderLabel = displaySenderOf(primary);
     const times = [...new Set(list.map(x => x.cleaned.time).filter(Boolean))];
     const timeRange = times.length > 1 ? `${times[times.length - 1]} → ${times[0]}` : (times[0] || '');
-    addMeta('聊天室', ev.chat_name || '(未命名)');
+    addMeta('聊天室名稱', ev.chat_name || '(未命名)');
     addMeta('發文者', senderLabel);
     addMeta('發文時間', timeRange);
     card.appendChild(head);
@@ -1549,7 +1670,20 @@ const INDEX_HTML: &str = r##"<!doctype html>
     card.appendChild(aiBox);
 
     const actions = el('div', 'card-actions');
-    if (st === 'pending') {
+    if (isMonitorView) {
+      const alreadyQueued = state.requested.has(ek) || Boolean(sugg && sugg.suggestion);
+      if (alreadyQueued) {
+        const bAdded = el('button', '', '✓ 已加入 Muse.AI 建議回覆訊息');
+        bAdded.disabled = true;
+        bAdded.style.opacity = '0.6';
+        bAdded.style.cursor = 'default';
+        actions.appendChild(bAdded);
+      } else {
+        const bAdd = el('button', 'primary', 'Tick：加入 Muse.AI 建議回覆訊息');
+        bAdd.addEventListener('click', () => requestSuggestion(ev));
+        actions.appendChild(bAdd);
+      }
+    } else if (st === 'pending') {
       const bDone = el('button', 'primary', list.length > 1 ? `✓ 全部打勾（${list.length} 則）` : '✓ 打勾（已回復）');
       bDone.addEventListener('click', () => setGroupStatus(allEvs, 'done'));
       const bDis = el('button', '', '略過');
@@ -1611,7 +1745,6 @@ const INDEX_HTML: &str = r##"<!doctype html>
     const baseScoped = deduped.filter((item) => {
       const { ev } = item;
       if (permOf(ev.platform, ev.chat_id) === 'hidden') return false;
-      if (statusOf(ev) !== 'pending') return false;
       if (pf && ev.platform !== pf) return false;
       if (cf && ev.chat_name !== cf) return false;
       if (!inDateRange(ev, days)) return false;
@@ -1629,8 +1762,8 @@ const INDEX_HTML: &str = r##"<!doctype html>
       : `顯示 ${visibleTodos.length} 則（已去重）`;
     const tBox = document.getElementById('todo-list');
     tBox.replaceChildren();
-    if (!groups.length) tBox.appendChild(el('div', 'empty', '目前沒有符合條件的待回覆訊息'));
-    else groups.forEach(g => tBox.appendChild(makeCard(g, 'pending')));
+    if (!groups.length) tBox.appendChild(el('div', 'empty', '目前沒有符合條件的訊息'));
+    else groups.forEach(g => tBox.appendChild(makeCard(g, statusOf(g.items[0].ev), true)));
 
     const museItems = deduped.filter(({ ev }) => {
       if (permOf(ev.platform, ev.chat_id) === 'hidden') return false;
@@ -1645,9 +1778,9 @@ const INDEX_HTML: &str = r##"<!doctype html>
     const mBox = document.getElementById('muse-list');
     mBox.replaceChildren();
     if (!museItems.length) {
-      mBox.appendChild(el('div', 'empty', '目前尚無雲端 Muse 整理出的建議回覆。可先切到「待回覆 TODO」按「產生 Muse AI 建議」，或等待雲端 Muse 讀完上下文後回寫 state/suggestions.jsonl。'));
+      mBox.appendChild(el('div', 'empty', '目前尚無雲端 Muse 整理出的建議回覆。可先切到「全部訊息」按 Tick 加入建議清單，或等待雲端 Muse 讀完上下文後回寫 state/suggestions.jsonl。'));
     } else {
-      museItems.forEach(item => mBox.appendChild(makeCard({ items: [item] }, 'pending')));
+      museItems.forEach(item => mBox.appendChild(makeCard({ items: [item] }, 'pending', false)));
     }
 
     const doneItems = deduped.filter(({ ev }) => statusOf(ev) !== 'pending' && permOf(ev.platform, ev.chat_id) !== 'hidden' && inDateRange(ev, days));
@@ -1655,7 +1788,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
     const dBox = document.getElementById('done-list');
     dBox.replaceChildren();
     if (!doneGroups.length) dBox.appendChild(el('div', 'empty', '尚無已回復或已略過的紀錄'));
-    else doneGroups.forEach(g => dBox.appendChild(makeCard(g, statusOf(g.items[0].ev))));
+    else doneGroups.forEach(g => dBox.appendChild(makeCard(g, statusOf(g.items[0].ev), false)));
   }
 
   async function persistMyNames(list) {
@@ -1726,10 +1859,10 @@ const INDEX_HTML: &str = r##"<!doctype html>
       if (!seen.has(k)) seen.set(k, { platform: ev.platform, chat_id: ev.chat_id, chat_name: ev.chat_name || ev.chat_id });
     }
     const permOpts = [
-      ['hidden', 'hidden（完全隱藏）'],
-      ['read', 'read（唯讀，預設）'],
-      ['confirm', 'confirm（需人工確認）'],
-      ['auto', 'auto（允許自動/MCP）'],
+      ['hidden', 'hidden（不讀不顯示）'],
+      ['read', 'read（只讀提醒，不代發）'],
+      ['confirm', 'confirm（產生建議，你按送出才代發）'],
+      ['auto', 'auto（自動產生建議、自動送出，不需要你按）'],
     ];
     for (const chat of seen.values()) {
       const tr = document.createElement('tr');

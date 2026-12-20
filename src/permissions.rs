@@ -132,6 +132,7 @@ impl PermissionStore {
         let path = state_dir.join(FILE_NAME);
         let content = match fs::read_to_string(&path) {
             Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
             Err(e) => {
                 eprintln!(
                     "permissions: failed to read '{}' ({e}); defaulting to empty store",
@@ -140,8 +141,9 @@ impl PermissionStore {
                 return Self::default();
             }
         };
+        let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
 
-        match Self::from_json(&content) {
+        match Self::from_json(content) {
             Ok(store) => store,
             Err(msg) => {
                 eprintln!(
