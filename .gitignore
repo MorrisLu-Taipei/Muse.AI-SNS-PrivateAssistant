@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+config.toml
+outbox/
+target/
+*.edb
+*.db
+*.sqlite*
+*.jsonl

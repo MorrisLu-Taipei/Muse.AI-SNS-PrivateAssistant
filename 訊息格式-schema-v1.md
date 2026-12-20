@@ -1,6 +1,6 @@
-# Private SNS 訊息格式 schema v1（草案，待 Morris 確認）
+# Private SNS 訊息格式 schema v1（草案，待 User 確認）
 
-Daemon 上傳到私人 repo `MorrisLu-Taipei/Private-SNS-Morris` 的格式。
+Daemon 上傳到私人 repo `UserLu-Taipei/<your-private-repo>` 的格式。
 一則新訊息一個 JSON 物件，JSONL 一行一則，檔名 `inbox/YYYY-MM-DD.jsonl`。
 內容只進私人 repo 與私人聊天，不進公司 repo、不代發送。
 
@@ -24,8 +24,8 @@ Daemon 上傳到私人 repo `MorrisLu-Taipei/Private-SNS-Morris` 的格式。
 
 欄位說明：
 
-- `context_before`：前 N 則（config 的 `context_before`，預設 10），Morris 要求讀上下文，不只看單句。
-- `needs_reply`：Muse 判斷是否需要 Morris 回復；需要就私人聊天提醒。
-- `morris_replied`：Morris 回復後由 Muse 補記 `{"text": "回復內容", "at": "時間"}`，避免重複提醒，也留紀錄。
+- `context_before`：前 N 則（config 的 `context_before`，預設 10），User 要求讀上下文，不只看單句。
+- `needs_reply`：Muse 判斷是否需要 User 回復；需要就私人聊天提醒。
+- `morris_replied`：User 回復後由 Muse 補記 `{"text": "回復內容", "at": "時間"}`，避免重複提醒，也留紀錄。
 - 去重：Muse 端用 `platform + chat_id + message_id` 判斷新舊，同一則不重複通知。
 - 盤點報告格式見 daemon 輸出的 `private-sns/inventory/v1`（無內容，只有檔案清單）。

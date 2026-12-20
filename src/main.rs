@@ -1,15 +1,15 @@
 //! Private SNS daemon v0.1 — POC 盤點版
 //!
-//! Morris 2026-12-20 定的方向：自己寫、Rust、參數設定、直接裝本機、
+//! User 2026-12-20 定的方向：自己寫、Rust、參數設定、直接裝本機、
 //! 不用 Docker、不用 LineBridge、不開後門（不用 SSH / Tunnel）。
-//! Daemon 在 Morris PC、LINE/WeChat 登入狀態下唯讀白名單，
-//! 上傳到私人 repo MorrisLu-Taipei/Private-SNS-Morris，Muse 每 5 分鐘讀，
-//! 提醒 Morris 回復並記錄他回復什麼，讀訊息要帶上下文。
+//! Daemon 在 User PC、LINE/WeChat 登入狀態下唯讀白名單，
+//! 上傳到私人 repo UserLu-Taipei/<your-private-repo>，Muse 每 5 分鐘讀，
+//! 提醒 User 回復並記錄他回復什麼，讀訊息要帶上下文。
 //!
 //! v0.1 只做 POC 第一步：盤點本機資料檔（路徑/大小/修改時間），
 //! 不輸出任何訊息內容。原因：Windows LINE 本機資料是加密 .edb，
 //! WeChat 本機資料也加密，能不能在登入狀態下讀、怎麼讀，
-//! 必須先用 Morris 指定的測試聊天室驗證，不能先承諾讀全部歷史。
+//! 必須先用 User 指定的測試聊天室驗證，不能先承諾讀全部歷史。
 //!
 //! 安全邊界（寫死在程式裡，不是靠自律）：
 //! - 沒有任何發送功能，沒有網路連線程式碼。
@@ -205,7 +205,7 @@ fn run_once(cfg: &Config) -> Result<PathBuf, String> {
         render(&wechat_files),
     );
 
-    // dry_run 時寫本機 outbox；正式上傳（寫進 repo clone）等 Morris 確認格式後才開。
+    // dry_run 時寫本機 outbox；正式上傳（寫進 repo clone）等 User 確認格式後才開。
     let out_dir = if cfg.dry_run || cfg.repo_dir.is_empty() {
         PathBuf::from("outbox")
     } else {

@@ -3,7 +3,7 @@
 # 不要把 GitHub token / 密碼寫進這個檔。
 
 # 私人 repo 的本機 clone 路徑（daemon 只寫檔到這裡，git push 由你確認後再開）
-repo_dir = "C:\\Users\\Morris\\Private-SNS-Morris"
+repo_dir = "C:\\Users\\User\\<your-private-repo>"
 
 # 上傳間隔（秒）。Muse 端每 5 分鐘讀 repo，這裡先跟著 300。
 interval_secs = 300
