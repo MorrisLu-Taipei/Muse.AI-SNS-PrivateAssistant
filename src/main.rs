@@ -31,6 +31,7 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod pii;
+mod sender;
 mod tray;
 mod uia;
 mod web;
@@ -64,6 +65,11 @@ struct Config {
     pii_mask_card: bool,
     pii_mask_phone: bool,
     pii_mask_email: bool,
+    send_enabled: bool,
+    send_dry_run: bool,
+    line_send_key: String,
+    send_max_per_min: usize,
+    send_chat_cooldown_sec: u64,
 }
 
 impl Default for Config {
@@ -88,6 +94,11 @@ impl Default for Config {
             pii_mask_card: true,
             pii_mask_phone: false,
             pii_mask_email: false,
+            send_enabled: false,
+            send_dry_run: true,
+            line_send_key: "enter".to_string(),
+            send_max_per_min: 5,
+            send_chat_cooldown_sec: 3,
         }
     }
 }
@@ -206,6 +217,23 @@ fn parse_config(text: &str) -> Result<Config, String> {
             "PII_MASK_CARD" => cfg.pii_mask_card = parse_bool(value)?,
             "PII_MASK_PHONE" => cfg.pii_mask_phone = parse_bool(value)?,
             "PII_MASK_EMAIL" => cfg.pii_mask_email = parse_bool(value)?,
+            "SEND_ENABLED" => cfg.send_enabled = parse_bool(value)?,
+            "SEND_DRY_RUN" => cfg.send_dry_run = parse_bool(value)?,
+            "LINE_SEND_KEY" => {
+                let k = unquote(value).to_ascii_lowercase();
+                if k != "enter" && k != "ctrl_enter" {
+                    return Err(format!("LINE_SEND_KEY 只能是 enter 或 ctrl_enter，收到: {k}"));
+                }
+                cfg.line_send_key = k;
+            }
+            "SEND_MAX_PER_MIN" => {
+                let n = parse_num(value)? as usize;
+                cfg.send_max_per_min = n.clamp(1, 5);
+            }
+            "SEND_CHAT_COOLDOWN_SEC" => {
+                let n = parse_num(value)?;
+                cfg.send_chat_cooldown_sec = n.max(3);
+            }
             other => return Err(format!("未知設定項: {other}（第 {} 行）", lineno + 1)),
         }
     }
@@ -601,7 +629,11 @@ fn append_jsonl_lines(path: &Path, lines: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn run_once(cfg: &Config) -> Result<PathBuf, String> {
+fn run_once(
+    cfg: &Config,
+    limiter: &mut sender::RateLimiter,
+    send_paused: bool,
+) -> Result<PathBuf, String> {
     let line_dir = if cfg.line_data_dir.is_empty() {
         default_line_dir()
     } else {
@@ -736,12 +768,41 @@ fn run_once(cfg: &Config) -> Result<PathBuf, String> {
     }
 
     let cleaned_files = cleanup_expired_events(&events_dir, cfg.retention_days, now);
+    let send_cfg = sender::SendConfig {
+        enabled: cfg.send_enabled,
+        dry_run: cfg.send_dry_run,
+        line_send_key: cfg.line_send_key.clone(),
+        max_per_min: cfg.send_max_per_min,
+        chat_cooldown_sec: cfg.send_chat_cooldown_sec,
+    };
+    let send_queue_dir = PathBuf::from("outbox").join("send-queue");
+    let state_dir_for_send = if cfg.dry_run {
+        PathBuf::from("state")
+    } else {
+        PathBuf::from(&cfg.inbox_dir)
+            .parent()
+            .map(|p| p.join("state"))
+            .unwrap_or_else(|| PathBuf::from("state"))
+    };
+    let send_log_dir = state_dir_for_send.join("send-log");
+    let (send_processed, send_unknown) = sender::process_send_queue(
+        &send_cfg,
+        send_paused,
+        &send_queue_dir,
+        &send_log_dir,
+        &cfg.line_whitelist,
+        &cfg.wechat_whitelist,
+        &cfg.blacklist,
+        limiter,
+    );
+    let cleaned_send_logs =
+        sender::cleanup_expired_send_logs(&send_log_dir, cfg.retention_days, now);
     let total_read_errors = line_errors + wechat_errors + uia_errors;
     let any_truncated = line_truncated || wechat_truncated;
 
     // 輸出非機密設定與健康狀態摘要 config-summary.json，供 Muse SNS 專區唯讀顯示（不碰 .env）。
     let summary = format!(
-        "{{\n  \"schema\": \"private-sns/config-summary/v1\",\n  \"daemon_version\": \"{DAEMON_VERSION}\",\n  \"last_run_unix\": {now},\n  \"dry_run\": {},\n  \"read_interval_sec\": {},\n  \"muse_analyze_interval_sec\": {},\n  \"retention_days\": {},\n  \"line_whitelist_count\": {},\n  \"wechat_whitelist_count\": {},\n  \"blacklist_count\": {},\n  \"pii_guardrail_enabled\": {},\n  \"pii_mask_otp\": {},\n  \"pii_mask_secrets\": {},\n  \"pii_mask_id\": {},\n  \"pii_mask_card\": {},\n  \"pii_mask_phone\": {},\n  \"pii_mask_email\": {},\n  \"line_file_count\": {},\n  \"wechat_file_count\": {},\n  \"read_errors\": {total_read_errors},\n  \"uia_errors\": {uia_errors},\n  \"truncated\": {any_truncated},\n  \"events_written_last_run\": {},\n  \"events_seen_total\": {},\n  \"pii_redacted_count\": {pii_redacted_count},\n  \"cleaned_expired_files\": {cleaned_files}\n}}\n",
+        "{{\n  \"schema\": \"private-sns/config-summary/v1\",\n  \"daemon_version\": \"{DAEMON_VERSION}\",\n  \"last_run_unix\": {now},\n  \"dry_run\": {},\n  \"read_interval_sec\": {},\n  \"muse_analyze_interval_sec\": {},\n  \"retention_days\": {},\n  \"line_whitelist_count\": {},\n  \"wechat_whitelist_count\": {},\n  \"blacklist_count\": {},\n  \"pii_guardrail_enabled\": {},\n  \"pii_mask_otp\": {},\n  \"pii_mask_secrets\": {},\n  \"pii_mask_id\": {},\n  \"pii_mask_card\": {},\n  \"pii_mask_phone\": {},\n  \"pii_mask_email\": {},\n  \"send_enabled\": {},\n  \"send_dry_run\": {},\n  \"send_paused\": {send_paused},\n  \"send_processed_last_run\": {send_processed},\n  \"send_unknown_last_run\": {send_unknown},\n  \"line_file_count\": {},\n  \"wechat_file_count\": {},\n  \"read_errors\": {total_read_errors},\n  \"uia_errors\": {uia_errors},\n  \"truncated\": {any_truncated},\n  \"events_written_last_run\": {},\n  \"events_seen_total\": {},\n  \"pii_redacted_count\": {pii_redacted_count},\n  \"cleaned_expired_files\": {}\n}}\n",
         cfg.dry_run,
         cfg.read_interval_secs,
         cfg.muse_analyze_interval_secs,
@@ -756,10 +817,13 @@ fn run_once(cfg: &Config) -> Result<PathBuf, String> {
         cfg.pii_mask_card,
         cfg.pii_mask_phone,
         cfg.pii_mask_email,
+        cfg.send_enabled,
+        cfg.send_dry_run,
         line_files.len(),
         wechat_files.len(),
         new_lines.len(),
         seen_order.len(),
+        cleaned_files + cleaned_send_logs,
     );
     let summary_path = status_dir.join("config-summary.json");
     let _ = write_atomic_inner(&summary_path, &summary, false)?;
@@ -875,8 +939,9 @@ fn main() -> ExitCode {
         return tray::run_tray(cfg, run_once, ui_url);
     }
     let mut backoff_secs: u64 = 30;
+    let mut limiter = sender::RateLimiter::default();
     loop {
-        match run_once(&cfg) {
+        match run_once(&cfg, &mut limiter, false) {
             Ok(_) => backoff_secs = 30,
             Err(e) => {
                 if once {

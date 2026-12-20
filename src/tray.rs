@@ -10,7 +10,7 @@ pub const AUTHOR_URL: &str = "https://morrislu-ai.tigerai.workers.dev/";
 #[cfg(windows)]
 pub fn run_tray(
     cfg: crate::Config,
-    run_fn: fn(&crate::Config) -> Result<std::path::PathBuf, String>,
+    run_fn: fn(&crate::Config, &mut crate::sender::RateLimiter, bool) -> Result<std::path::PathBuf, String>,
     ui_url: Option<String>,
 ) -> std::process::ExitCode {
     use std::process::ExitCode;
@@ -50,9 +50,11 @@ pub fn run_tray(
     const ID_AUTHOR: usize = 1003;
     const ID_EXIT: usize = 1004;
     const ID_OPEN_UI: usize = 1005;
+    const ID_SEND_PAUSE: usize = 1006;
 
     struct TrayState {
         running: Arc<AtomicBool>,
+        send_paused: Arc<AtomicBool>,
         quit: Arc<AtomicBool>,
         hicon_raw: isize,
         ui_url: Option<String>,
@@ -108,11 +110,18 @@ pub fn run_tray(
             WM_TRAYICON => {
                 let event = (lparam.0 & 0xffff) as u32;
                 if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
-                    let is_running = TRAY_STATE
+                    let (is_running, is_send_paused) = TRAY_STATE
                         .lock()
                         .ok()
-                        .and_then(|g| g.as_ref().map(|s| s.running.load(Ordering::SeqCst)))
-                        .unwrap_or(false);
+                        .and_then(|g| {
+                            g.as_ref().map(|s| {
+                                (
+                                    s.running.load(Ordering::SeqCst),
+                                    s.send_paused.load(Ordering::SeqCst),
+                                )
+                            })
+                        })
+                        .unwrap_or((false, false));
                     if let Ok(menu) = CreatePopupMenu() {
                         let start_flags = if is_running {
                             MF_STRING | MF_GRAYED
@@ -128,6 +137,12 @@ pub fn run_tray(
                         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                         let _ = AppendMenuW(menu, start_flags, ID_START, w!("啟動"));
                         let _ = AppendMenuW(menu, stop_flags, ID_STOP, w!("停止"));
+                        let pause_label = if is_send_paused {
+                            w!("恢復代發")
+                        } else {
+                            w!("暫停代發")
+                        };
+                        let _ = AppendMenuW(menu, MF_STRING, ID_SEND_PAUSE, pause_label);
                         let _ = AppendMenuW(menu, MF_STRING, ID_AUTHOR, w!("作者介紹"));
                         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                         let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("結束"));
@@ -184,6 +199,25 @@ pub fn run_tray(
                             }
                         }
                     }
+                    ID_SEND_PAUSE => {
+                        if let Ok(g) = TRAY_STATE.lock() {
+                            if let Some(s) = g.as_ref() {
+                                let next = !s.send_paused.load(Ordering::SeqCst);
+                                s.send_paused.store(next, Ordering::SeqCst);
+                                let tip = if next {
+                                    "Muse.AI SNS Daemon（已暫停代發）"
+                                } else {
+                                    "Muse.AI SNS Daemon（執行中）"
+                                };
+                                set_tip(
+                                    hwnd,
+                                    HICON(s.hicon_raw as *mut core::ffi::c_void),
+                                    tip,
+                                    NIM_MODIFY,
+                                );
+                            }
+                        }
+                    }
                     ID_AUTHOR => {
                         open_url(AUTHOR_URL);
                     }
@@ -224,16 +258,20 @@ pub fn run_tray(
     }
 
     let running = Arc::new(AtomicBool::new(true));
+    let send_paused = Arc::new(AtomicBool::new(false));
     let quit = Arc::new(AtomicBool::new(false));
     let worker_running = Arc::clone(&running);
+    let worker_send_paused = Arc::clone(&send_paused);
     let worker_quit = Arc::clone(&quit);
     let interval = cfg.read_interval_secs.max(30);
 
     let worker = std::thread::spawn(move || {
         let mut backoff = 30u64;
+        let mut limiter = crate::sender::RateLimiter::default();
         while !worker_quit.load(Ordering::SeqCst) {
             if worker_running.load(Ordering::SeqCst) {
-                match run_fn(&cfg) {
+                let paused = worker_send_paused.load(Ordering::SeqCst);
+                match run_fn(&cfg, &mut limiter, paused) {
                     Ok(_) => backoff = 30,
                     Err(e) => {
                         eprintln!("警告: 本輪失敗（{e}），{backoff} 秒後重試");
@@ -264,6 +302,7 @@ pub fn run_tray(
     if let Ok(mut g) = TRAY_STATE.lock() {
         *g = Some(TrayState {
             running,
+            send_paused,
             quit,
             hicon_raw: hicon.0 as isize,
             ui_url,
@@ -320,7 +359,7 @@ pub fn run_tray(
 #[cfg(not(windows))]
 pub fn run_tray(
     _cfg: crate::Config,
-    _run_fn: fn(&crate::Config) -> Result<std::path::PathBuf, String>,
+    _run_fn: fn(&crate::Config, &mut crate::sender::RateLimiter, bool) -> Result<std::path::PathBuf, String>,
     _ui_url: Option<String>,
 ) -> std::process::ExitCode {
     eprintln!("--tray 僅支援 Windows");
