@@ -1,0 +1,8 @@
+[package]
+name = "private-sns-daemon"
+version = "0.1.0"
+edition = "2021"
+
+# v0.1 POC: std only, no external crates, so `cargo build --release` works offline
+# after Rust is installed. No network code, no send function, by design.
+[dependencies]
