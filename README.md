@@ -1,4 +1,10 @@
+<p align="center">
+  <img src="assets/tigerai-logo.png" alt="TigerAI Logo" width="150" />
+</p>
+
 # Muse.AI SNS PrivateAssistant
+
+> **授權說明**：本專案可免費使用，但 **LOGO、工作列 icon 與「作者介紹」連結（https://morrislu-ai.tigerai.workers.dev/）不得修改或移除**，詳見 [`LICENSE`](LICENSE)。
 
 ## 版本更新紀錄摘要
 

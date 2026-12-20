@@ -21,6 +21,7 @@
 //! - 盤點只輸出相對路徑並遮罩帳號資料夾名；不跟隨 symlink / Junction。
 //! - 寫檔 atomic（先 .tmp 再 rename），固定檔名不無限堆積，內容無變化不重寫。
 
+use std::collections::HashSet;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
@@ -28,6 +29,13 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+mod pii;
+mod tray;
+mod uia;
+
+const MAX_SEEN_IDS: usize = 50_000;
+const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_FILES: usize = 10_000;
 // FileStorage: 一般 PC WeChat DB 在 Msg/，故跳過以省掃描；若 POC 實測特定版本 DB 在 FileStorage/ 再調整。
@@ -457,13 +465,15 @@ fn default_wechat_dir() -> PathBuf {
     PathBuf::from("WeChat Files")
 }
 
-/// Atomic write：PID 暫存檔 + sync_all + rename；失敗清 .tmp；無變化不重寫。
-fn write_atomic(path: &Path, content: &str) -> Result<bool, String> {
-    if let Ok(existing) = fs::read_to_string(path) {
-        let strip = |s: &str| s.lines()
-            .filter(|l| !l.trim_start().starts_with("\"generated_unix\":"))
-            .collect::<Vec<_>>().join("\n");
-        if strip(&existing) == strip(content) { return Ok(false); }
+/// Atomic write：PID 暫存檔 + sync_all + rename；失敗清 .tmp；若 ignore_ts 為 true 則內容無變化不重寫。
+fn write_atomic_inner(path: &Path, content: &str, ignore_ts: bool) -> Result<bool, String> {
+    if ignore_ts {
+        if let Ok(existing) = fs::read_to_string(path) {
+            let strip = |s: &str| s.lines()
+                .filter(|l| !l.trim_start().starts_with("\"generated_unix\":"))
+                .collect::<Vec<_>>().join("\n");
+            if strip(&existing) == strip(content) { return Ok(false); }
+        }
     }
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let write_tmp = (|| -> std::io::Result<()> {
@@ -480,6 +490,114 @@ fn write_atomic(path: &Path, content: &str) -> Result<bool, String> {
         return Err(format!("無法 rename 到 {}: {e}", path.display()));
     }
     Ok(true)
+}
+
+fn write_atomic(path: &Path, content: &str) -> Result<bool, String> {
+    write_atomic_inner(path, content, true)
+}
+
+/// Convert UNIX seconds to UTC YYYY-MM-DD (Howard Hinnant civil_from_days, std only).
+fn format_utc_date(unix_secs: u64) -> String {
+    let z = (unix_secs / 86_400) as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn parse_ymd_days(name: &str) -> Option<i64> {
+    let stem = name.strip_suffix(".jsonl")?;
+    if stem.len() != 10 {
+        return None;
+    }
+    let y: i64 = stem[0..4].parse().ok()?;
+    if &stem[4..5] != "-" || &stem[7..8] != "-" {
+        return None;
+    }
+    let m: u32 = stem[5..7].parse().ok()?;
+    let d: u32 = stem[8..10].parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe as i64 - 719_468)
+}
+
+/// 清理 events_dir 中超過 retention_days 的 YYYY-MM-DD.jsonl（絕不碰 state/）。
+fn cleanup_expired_events(events_dir: &Path, retention_days: u64, now_unix: u64) -> usize {
+    if retention_days == 0 || !events_dir.is_dir() {
+        return 0;
+    }
+    let today_days = (now_unix / 86_400) as i64;
+    let cutoff = today_days - retention_days as i64;
+    let mut removed = 0usize;
+    let Ok(entries) = fs::read_dir(events_dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(file_days) = parse_ymd_days(&name) {
+            if file_days < cutoff && fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+fn load_seen(path: &Path) -> (Vec<String>, HashSet<String>) {
+    let mut order = Vec::new();
+    let mut set = HashSet::new();
+    if let Ok(text) = fs::read_to_string(path) {
+        for line in text.lines() {
+            let k = line.trim();
+            if !k.is_empty() && set.insert(k.to_string()) {
+                order.push(k.to_string());
+            }
+        }
+    }
+    (order, set)
+}
+
+fn save_seen(path: &Path, order: &[String]) -> Result<(), String> {
+    let start = order.len().saturating_sub(MAX_SEEN_IDS);
+    let mut buf = String::new();
+    for k in &order[start..] {
+        buf.push_str(k);
+        buf.push('\n');
+    }
+    let _ = write_atomic_inner(path, &buf, false)?;
+    Ok(())
+}
+
+fn append_jsonl_lines(path: &Path, lines: &[String]) -> Result<(), String> {
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("無法開啟 {}: {e}", path.display()))?;
+    for line in lines {
+        f.write_all(line.as_bytes())
+            .and_then(|_| f.write_all(b"\n"))
+            .map_err(|e| format!("無法寫入 {}: {e}", path.display()))?;
+    }
+    f.sync_all()
+        .map_err(|e| format!("無法 sync {}: {e}", path.display()))?;
+    Ok(())
 }
 
 fn run_once(cfg: &Config) -> Result<PathBuf, String> {
@@ -510,6 +628,7 @@ fn run_once(cfg: &Config) -> Result<PathBuf, String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let date_str = format_utc_date(now);
 
     let render = |files: &[FileInfo]| -> String {
         let mut buf = String::new();
@@ -538,21 +657,125 @@ fn run_once(cfg: &Config) -> Result<PathBuf, String> {
     );
 
     // R4: 盤點是狀態檔不是事件，正式模式寫 inbox/status/，不混 inbox/events/。
-    // DRY_RUN=false 前 inbox_dir 必須已存在（User 確認過路徑），不靜默建錯目錄。
-    let out_dir = if cfg.dry_run {
+    let status_dir = if cfg.dry_run {
         PathBuf::from("outbox")
     } else {
         PathBuf::from(&cfg.inbox_dir).join("status")
     };
-    fs::create_dir_all(&out_dir).map_err(|e| format!("無法建立 {}: {e}", out_dir.display()))?;
-    let out_path = out_dir.join("inventory-latest.json");
+    let events_dir = if cfg.dry_run {
+        PathBuf::from("outbox").join("events-preview")
+    } else {
+        PathBuf::from(&cfg.inbox_dir).join("events")
+    };
+    fs::create_dir_all(&status_dir).map_err(|e| format!("無法建立 {}: {e}", status_dir.display()))?;
+    let out_path = status_dir.join("inventory-latest.json");
     let written = write_atomic(&out_path, &report)?;
+
+    // A2: Windows UI Automation 唯讀收集（僅白名單；先過 PII Guardrail 遮罩才落地）
+    let pii_policy = pii::PiiPolicy {
+        enabled: cfg.pii_guardrail_enabled,
+        mask_otp: cfg.pii_mask_otp,
+        mask_secrets: cfg.pii_mask_secrets,
+        mask_id: cfg.pii_mask_id,
+        mask_card: cfg.pii_mask_card,
+        mask_phone: cfg.pii_mask_phone,
+        mask_email: cfg.pii_mask_email,
+    };
+    let (raw_events, uia_errors) =
+        uia::collect_all(&cfg.line_whitelist, &cfg.wechat_whitelist, &cfg.blacklist)?;
+    let seen_path = status_dir.join("seen-ids.txt");
+    let (mut seen_order, mut seen_set) = load_seen(&seen_path);
+    let mut new_lines: Vec<String> = Vec::new();
+    let mut pii_redacted_count = 0usize;
+
+    for ev in &raw_events {
+        let (chat_id, message_id, dedup_key) = uia::make_event_ids(ev);
+        if seen_set.contains(&dedup_key) {
+            continue;
+        }
+        let redacted = pii::redact(&ev.text, &pii_policy);
+        let sender_redacted = pii::redact(&ev.sender, &pii_policy);
+        let mut rtypes = redacted.redacted_types.clone();
+        for t in &sender_redacted.redacted_types {
+            if !rtypes.contains(t) {
+                rtypes.push(t);
+            }
+        }
+        let is_redacted = redacted.pii_redacted || sender_redacted.pii_redacted;
+        if is_redacted {
+            pii_redacted_count += 1;
+        }
+        let rtypes_json = rtypes
+            .iter()
+            .map(|t| format!("\"{t}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let line = format!(
+            "{{\"schema\": \"private-sns/message/v1\", \"platform\": \"{}\", \"chat_id\": \"{}\", \"chat_name\": \"{}\", \"message_id\": \"{}\", \"sender\": \"{}\", \"sent_at\": \"{}\", \"sent_unix\": {now}, \"source\": \"{}\", \"text\": \"{}\", \"pii_redacted\": {is_redacted}, \"redacted_types\": [{rtypes_json}]}}",
+            ev.platform,
+            chat_id,
+            json_escape(&ev.chat_name),
+            message_id,
+            json_escape(&sender_redacted.text),
+            json_escape(&if ev.time_label.is_empty() { date_str.clone() } else { ev.time_label.clone() }),
+            ev.source,
+            json_escape(&redacted.text),
+        );
+        new_lines.push(line);
+        seen_set.insert(dedup_key.clone());
+        seen_order.push(dedup_key);
+    }
+
+    if !new_lines.is_empty() {
+        fs::create_dir_all(&events_dir)
+            .map_err(|e| format!("無法建立 {}: {e}", events_dir.display()))?;
+        let event_path = events_dir.join(format!("{date_str}.jsonl"));
+        append_jsonl_lines(&event_path, &new_lines)?;
+        save_seen(&seen_path, &seen_order)?;
+    }
+
+    let cleaned_files = cleanup_expired_events(&events_dir, cfg.retention_days, now);
+    let total_read_errors = line_errors + wechat_errors + uia_errors;
+    let any_truncated = line_truncated || wechat_truncated;
+
+    // 輸出非機密設定與健康狀態摘要 config-summary.json，供 Muse SNS 專區唯讀顯示（不碰 .env）。
+    let summary = format!(
+        "{{\n  \"schema\": \"private-sns/config-summary/v1\",\n  \"daemon_version\": \"{DAEMON_VERSION}\",\n  \"last_run_unix\": {now},\n  \"dry_run\": {},\n  \"read_interval_sec\": {},\n  \"muse_analyze_interval_sec\": {},\n  \"retention_days\": {},\n  \"line_whitelist_count\": {},\n  \"wechat_whitelist_count\": {},\n  \"blacklist_count\": {},\n  \"pii_guardrail_enabled\": {},\n  \"pii_mask_otp\": {},\n  \"pii_mask_secrets\": {},\n  \"pii_mask_id\": {},\n  \"pii_mask_card\": {},\n  \"pii_mask_phone\": {},\n  \"pii_mask_email\": {},\n  \"line_file_count\": {},\n  \"wechat_file_count\": {},\n  \"read_errors\": {total_read_errors},\n  \"uia_errors\": {uia_errors},\n  \"truncated\": {any_truncated},\n  \"events_written_last_run\": {},\n  \"events_seen_total\": {},\n  \"pii_redacted_count\": {pii_redacted_count},\n  \"cleaned_expired_files\": {cleaned_files}\n}}\n",
+        cfg.dry_run,
+        cfg.read_interval_secs,
+        cfg.muse_analyze_interval_secs,
+        cfg.retention_days,
+        cfg.line_whitelist.len(),
+        cfg.wechat_whitelist.len(),
+        cfg.blacklist.len(),
+        cfg.pii_guardrail_enabled,
+        cfg.pii_mask_otp,
+        cfg.pii_mask_secrets,
+        cfg.pii_mask_id,
+        cfg.pii_mask_card,
+        cfg.pii_mask_phone,
+        cfg.pii_mask_email,
+        line_files.len(),
+        wechat_files.len(),
+        new_lines.len(),
+        seen_order.len(),
+    );
+    let summary_path = status_dir.join("config-summary.json");
+    let _ = write_atomic_inner(&summary_path, &summary, false)?;
 
     println!("LINE 資料檔 .edb {} 個（讀取錯誤 {}）", line_files.len(), line_errors);
     println!(
         "WeChat 資料檔 db {} 個（讀取錯誤 {}）",
         wechat_files.len(),
         wechat_errors
+    );
+    println!(
+        "A2 UIA 收集: 掃得白名單項目 {} 則、新增寫入 {} 則（PII 遮罩 {} 則、UIA 錯誤 {}、過期清理 {} 檔）",
+        raw_events.len(),
+        new_lines.len(),
+        pii_redacted_count,
+        uia_errors,
+        cleaned_files
     );
     println!(
         "白名單 LINE {} / WeChat {}；黑名單 {}；上下文前 {} 後 {}；間隔 {} 秒；dry_run={}",
@@ -569,6 +792,7 @@ fn run_once(cfg: &Config) -> Result<PathBuf, String> {
     } else {
         println!("盤點無變化，未重寫: {}", out_path.display());
     }
+    println!("狀態摘要已更新: {}", summary_path.display());
     if cfg.line_whitelist.is_empty() && cfg.wechat_whitelist.is_empty() {
         println!("提醒: 白名單是空的，目前不會收集任何聊天室。先填一個測試聊天室做 POC。");
     }
@@ -579,6 +803,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     let mut config_path = ".env".to_string();
     let mut once = false;
+    let mut use_tray = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -594,9 +819,14 @@ fn main() -> ExitCode {
                 once = true;
                 i += 1;
             }
+            "--tray" => {
+                use_tray = true;
+                i += 1;
+            }
             "--help" | "-h" => {
-                println!("用法: private-sns-daemon [--config .env] [--once]");
-                println!("  --once   只跑一次盤點就結束（POC 用）");
+                println!("用法: private-sns-daemon [--config .env] [--once | --tray]");
+                println!("  --once   只跑一次盤點與 A2 白名單收集就結束");
+                println!("  --tray   顯示 Windows 工作列小 icon（啟動 / 停止 / 作者介紹 / 結束）");
                 println!("  不加     每 READ_INTERVAL_SEC 秒跑一次，Ctrl+C 停止");
                 return ExitCode::SUCCESS;
             }
@@ -628,6 +858,9 @@ fn main() -> ExitCode {
     if !cfg.dry_run && !Path::new(&cfg.inbox_dir).is_dir() {
         eprintln!("設定錯誤: INBOX_DIR 不存在或不是目錄: {}（請先建立並確認路徑）", cfg.inbox_dir);
         return ExitCode::FAILURE;
+    }
+    if use_tray {
+        return tray::run_tray(cfg, run_once);
     }
     let mut backoff_secs: u64 = 30;
     loop {
