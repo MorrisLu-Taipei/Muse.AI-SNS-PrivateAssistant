@@ -139,12 +139,11 @@ flowchart TD
 
 ## 安裝（User）
 
-### 給 AI Agent 看的專用安裝說明（推薦）
+給 Agent 看的安裝說明（都是給 Agent 讀的，人不用自己啃）：
 
-- **#1 給其他 Muse Agent 看**（批次讀、去重、`state/`、Web UI、90 天清理）：[`docs/INSTALL_FOR_MUSE_AGENT.md`](docs/INSTALL_FOR_MUSE_AGENT.md)
-- **#2 給本機 AI Agent 看**（如 Antigravity / Gemini / Claude Code / Codex 在 Windows 安裝與驗證 daemon）：[`docs/INSTALL_FOR_LOCAL_AGENT.md`](docs/INSTALL_FOR_LOCAL_AGENT.md)
-
-### 手動安裝
+- #1 給其他 Muse：[`docs/install-for-muse.md`](docs/install-for-muse.md) — Muse 怎麼引導 User、驗收、維護 SNS 專區與提醒閉環。
+- #2 給本機 AI Agent：[`docs/install-for-local-agent.md`](docs/install-for-local-agent.md) — 本機 Agent（例如 Antigravity / Gemini）怎麼在 Windows PC 實際安裝、驗證與去識別化回報。
+- 詳細 Windows SOP：[`docs/ai-agent-install-guide.md`](docs/ai-agent-install-guide.md)
 
 需求：Rust >= 1.65（`src/main.rs` 用到 `let ... else`）。
 
@@ -164,6 +163,9 @@ flowchart TD
 - `src/main.rs` — Rust daemon（std only，無外部套件）
 - `.env.example` — 設定範例（唯一設定方式）
 - `訊息格式-schema-v1.md` — inbox/events 與 state 格式
+- `docs/install-for-muse.md` — 安裝說明 #1（給其他 Muse）
+- `docs/install-for-local-agent.md` — 安裝說明 #2（給本機 AI Agent）
+- `docs/ai-agent-install-guide.md` — Windows 安裝與驗證 SOP（詳細版）
 - `系統流程圖.md` — 指向本 README（單一事實來源）
 
 ## Windows 目錄權限（ACL）建議
