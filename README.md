@@ -15,6 +15,7 @@
 | 2026-12-20 | Review 修正 | R1–R10、C1 編譯錯誤、S1–S3、Founder 決策 F1–F6（每 5 分鐘批次、TODO 打勾＝已回復、PII 遮罩開關、90 天保留）已對齊；系統架構圖與作業流程圖寫入本 README |
 | 2026-12-20 | UI 規格 | Q1–Q6 回覆（`review/06_MUSE_UI_SPEC.md`）與 SNS 專區 Web UI 規劃（`docs/sns-web-ui-plan.md`）；90 天清理分工：daemon 清 `inbox/events/`、Muse 清 `state/` 的 done/dismissed、保護 pending |
 | 2026-12-20 | 資料來源定案 | A2 Windows UI Automation 為 v0.2 主路線（review/08 實機、review/09 確認）；安裝說明合併單一來源 `docs/INSTALL_FOR_*` |
+| 2026-12-20 | 本機互通定案 | 系統架構圖與作業流程圖更新：雲端 Muse 經 User 本機 Muse Windows App 配對裝置 `files.read` 直接唯讀本機 inbox；不用 GitHub 中繼、不用 Webhook、不用手動上傳（review/10，實測 79 則） |
 | 待完成 | 尚未完成 | v0.2 A2 UI Automation 實作、正式讀訊息、工作列小 icon；程式未在本環境編譯驗證（無 rustc），安裝時以本機編譯結果為準 |
 
 ## 使用者情境故事：訊息很多，重要的卻漏回
@@ -44,7 +45,7 @@ User 每天在 LINE 和 WeChat 之間切換：客戶問報價、家人約時間�
 
 ## 系統架構圖
 
-誰跟誰連、資料放哪、邊界在哪，一張看完。重點：daemon 與 Muse 只在本機交接，不經 GitHub、不上雲端儲存；只有經遮罩的白名單欄位送 Muse AI（雲端）分析，不用地端 AI。
+誰跟誰連、資料放哪、邊界在哪，一張看完。重點：daemon 只寫本機 `inbox/`；雲端 Muse 透過 User 本機 **Muse Windows App 配對裝置**的 `files.read` 直接唯讀本機檔案。**不用 GitHub 中繼、不用 Webhook、不用手動上傳、不用另外進雲端 inbox**；只有經遮罩的白名單欄位供 Muse AI 分析，不用地端 AI。
 
 ```mermaid
 flowchart TB
@@ -64,23 +65,25 @@ flowchart TB
       ST["state/<br/>Muse 唯寫<br/>pending / done / dismissed"]
       OUT["outbox/<br/>盤點 / 預覽輸出"]
     end
-    subgraph Muse["本機 Muse"]
-      BATCH["每 5 分鐘批次讀（可調 10 分鐘）<br/>無新訊息不呼叫 AI"]
-      UI["SNS 專區 Dashboard<br/>TODO + 建議回復 + 狀態"]
-      TRAY["工作列小 icon（規劃）<br/>啟動 / 停止 / 開 Dashboard"]
-      BATCH --> UI
-      TRAY -.-> UI
-    end
+    APP["Muse Windows App<br/>User PC 配對裝置<br/>檔案存取經 User 授權"]
+    TRAY["工作列小 icon<br/>啟動 / 停止 / 開 Dashboard"]
     LINE --> SRC
     GATE -->|確認後 DRY_RUN=false| EV
+    GATE -->|盤點 / 狀態| STATUS
     GATE -->|預覽| OUT
-    EV --> BATCH
-    BATCH --> ST
-    UI -->|打勾 = 已回復| ST
+    EV -.->|本機檔案，不上傳| APP
+    STATUS -.->|本機檔案，不上傳| APP
   end
-  CLOUD["Muse AI（雲端）<br/>只收經遮罩的白名單欄位"]
-  BATCH -.->|分析 / 摘要 / 建議回復| CLOUD
-  CLOUD -.-> BATCH
+  subgraph Cloud["雲端 Muse（經配對裝置互通）"]
+    READ["files.read 直接唯讀<br/>inbox/events/ + inbox/status/<br/>不改 events/、不讀 .env"]
+    BATCH["每 5 分鐘批次分析（可調 10 分鐘）<br/>無新訊息不呼叫 AI<br/>只用經遮罩的白名單欄位"]
+    UI["SNS 專區 Dashboard<br/>TODO + 建議回復 + 狀態"]
+    READ --> BATCH --> UI
+  end
+  APP <-->|配對裝置通道<br/>非 GitHub / 非 Webhook / 非手動上傳| READ
+  UI -->|打勾 = 已回復| ST
+  BATCH --> ST
+  TRAY -.-> UI
 ```
 
 邊界說明：
@@ -88,9 +91,10 @@ flowchart TB
 | 邊界 | 規則 |
 |---|---|
 | daemon → inbox/events/ | 只新增事件，不改舊檔；先寫 .tmp 再 rename |
+| Muse Windows App → 雲端 Muse | PC 配對成裝置；雲端 Muse 用 `files.read` 直接唯讀 `inbox/events/`、`inbox/status/`，不改 events/、不讀 `.env` |
 | Muse → state/ | 只寫已讀 / 待回 / 已回復狀態，不回寫 events/ |
 | 本機 → Muse AI | 只送經 PII 遮罩的白名單欄位；OTP / 密碼 / 卡號 / 身分證不送 |
-| GitHub | 只放程式碼，不放聊天原文、不當中繼 |
+| GitHub / Webhook / 上傳 | 都不用：GitHub 只放程式碼；訊息不經 GitHub、不 POST Webhook、不需手動上傳或另進雲端 inbox |
 
 > **本機互通（已實機驗證）**：Muse Windows App 把 User PC 配對成裝置，雲端 Muse 透過配對裝置的 `files.read` 直接唯讀本機 `inbox/events/` 與 `inbox/status/`（不改 events/、不讀 `.env`）。不需要 Webhook、不需要手動上傳、不需要 GitHub 中繼。2026-12-20 實測讀到 79 則（LINE 76、WeChat 3，`pii_redacted=true` 1 則），SNS 專區 TODO 已產生。詳見 `review/10_MUSE_LOCAL_INTEROP.md`。
 
@@ -115,11 +119,12 @@ flowchart TD
   H -->|否| H1["改白黑名單與 PII 開關"]
   H1 --> G
   H -->|是| I["6. 建立 INBOX_DIR 目錄<br/>設 ACL 只給當前 User<br/>改 DRY_RUN=false 啟用"]
-  I --> J["7. daemon 常駐唯讀收集<br/>過濾 + 遮罩後寫 inbox/events/"]
-  J --> K{"Muse 每 5 分鐘批次<br/>有新訊息？"}
+  I --> J["7. daemon 常駐唯讀收集<br/>過濾 + 遮罩後寫 inbox/events/ + inbox/status/"]
+  J --> J2["7b. User 本機開 Muse Windows App<br/>PC 配對裝置並授權檔案存取"]
+  J2 --> K{"雲端 Muse 經配對裝置 files.read<br/>每 5 分鐘直接讀本機 inbox<br/>有新訊息？<br/>不用 GitHub / Webhook / 上傳"}
   K -->|無| K1["不呼叫 AI，安靜等待"]
   K1 --> K
-  K -->|有| L["8. 送經遮罩欄位給 Muse AI<br/>判斷要不要回 + 建議回復"]
+  K -->|有| L["8. Muse 用經遮罩欄位分析<br/>判斷要不要回 + 建議回復"]
   L --> M["9. SNS 專區 TODO 提醒 User<br/>User 自己在 LINE / WeChat 回復"]
   M --> N["10. Dashboard 打勾 = 已回復<br/>寫 state/ done + replied_at"]
   N --> O["11. 保留 90 天自動清理<br/>daemon 清 events、Muse 清 done/dismissed<br/>pending 不清"]
@@ -133,7 +138,7 @@ flowchart TD
 | 頻率 | 做什麼 | 誰做 |
 |---|---|---|
 | 持續 | 唯讀收集白名單訊息、遮罩、寫 inbox/events/ | daemon |
-| 每 5 分鐘（可調 10） | 批次讀新訊息；無新訊息不呼叫 AI | Muse |
+| 每 5 分鐘（可調 10） | 雲端 Muse 經本機 Muse App 配對裝置 `files.read` 直接讀 `inbox/events/`、`inbox/status/`；無新訊息不呼叫 AI；不用 GitHub / Webhook / 上傳 | Muse |
 | 有待回時 | Dashboard TODO + 建議回復提醒 | Muse → User |
 | 回復後 | 打勾記錄已回復，避免重複提醒 | User → state/ |
 | 每天 / 定期 | 清理 90 天前 events（daemon）與 done/dismissed（Muse，保護 pending） | daemon / Muse |
