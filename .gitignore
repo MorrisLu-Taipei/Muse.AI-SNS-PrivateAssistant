@@ -3,8 +3,13 @@
 !.env.example
 config.toml
 outbox/
+inbox/
+state/
 target/
 *.edb
 *.db
 *.sqlite*
 *.jsonl
+*.tmp
+*.log
+*.key
