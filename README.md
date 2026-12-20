@@ -8,7 +8,8 @@
 | 2026-12-20 | 架構定案 | 拿掉 GitHub 中繼與雲端儲存，改本機交接 `inbox/events/`、`inbox/status/`（daemon 唯寫）與 `state/`（Muse 唯寫）分流，避免雙寫衝突；不用地端 AI，經遮罩的白名單欄位才送 Muse AI（雲端）分析 |
 | 2026-12-20 | Review 修正 | R1–R10、C1 編譯錯誤、S1–S3、Founder 決策 F1–F6（每 5 分鐘批次、TODO 打勾＝已回復、PII 遮罩開關、90 天保留）已對齊；系統架構圖與作業流程圖寫入本 README |
 | 2026-12-20 | UI 規格 | Q1–Q6 回覆（`review/06_MUSE_UI_SPEC.md`）與 SNS 專區 Web UI 規劃（`docs/sns-web-ui-plan.md`）；90 天清理分工：daemon 清 `inbox/events/`、Muse 清 `state/` 的 done/dismissed、保護 pending |
-| 待完成 | 尚未完成 | 資料來源 Spike（Windows 通知列 / 加密 DB 測試聊天室）、正式讀訊息、工作列小 icon；程式未在本環境編譯驗證（無 rustc），安裝時以本機編譯結果為準 |
+| 2026-12-20 | 資料來源定案 | A2 Windows UI Automation 為 v0.2 主路線（review/08 實機、review/09 確認）；安裝說明合併單一來源 `docs/INSTALL_FOR_*` |
+| 待完成 | 尚未完成 | v0.2 A2 UI Automation 實作、正式讀訊息、工作列小 icon；程式未在本環境編譯驗證（無 rustc），安裝時以本機編譯結果為準 |
 
 ## 使用者情境故事：訊息很多，重要的卻漏回
 
@@ -30,7 +31,7 @@ User 每天在 LINE 和 WeChat 之間切換：客戶問報價、家人約時間�
 - **只提醒、不代發**：Muse 給待回覆清單與建議回復，User 自己回、打勾結案，系統記錄回復狀態避免重複提醒。
 - **給其他 User 用**：每人改自己的 `.env`（白名單、間隔、保留天數）即可安裝，不用建私人 repo、不用共用資料。
 
-> 現況提醒：v0.1 仍是盤點 POC，上述故事是目標情境；正式讀訊息待資料來源 Spike 驗證後才啟用。
+> 現況提醒：v0.1 仍是盤點 POC，上述故事是目標情境；資料來源已定案 A2（Windows UI Automation，實機雙平台全通，見 review/08），v0.2 實作後才啟用正式讀訊息。
 
 給其他 User 使用的個人 LINE / WeChat AI 特助（開發中，測試完成後可公開）。
 程式 repo：https://github.com/MorrisLu-Taipei/Muse.AI-SNS-PrivateAssistant
@@ -46,7 +47,7 @@ flowchart TB
     LINE["LINE / WeChat<br/>User 已登入"]
     subgraph Daemon["Rust daemon（唯讀、無發送、無網路）"]
       CFG[".env 設定<br/>白名單 / 黑名單 / 間隔 / PII 開關"]
-      SRC["資料來源 Spike<br/>A 通知列 / B 加密 DB 測試聊天室"]
+      SRC["資料來源 A2 定案<br/>Windows UI Automation 唯讀"]
       FLT["過濾層<br/>白名單 + 黑名單排除<br/>PII Guardrail 遮罩 + 去重"]
       GATE["預覽閘門<br/>DRY_RUN=true 只寫 outbox/"]
       CFG --> SRC --> FLT --> GATE
@@ -97,7 +98,7 @@ flowchart TD
   C --> D{"outbox 盤點正常？<br/>只有相對路徑、無帳號路徑"}
   D -->|否| D1["看錯誤修正 .env / 路徑<br/>fail-closed，不硬跑"]
   D1 --> C
-  D -->|是| E["4. 資料來源 Spike<br/>A 通知列 / B 加密 DB 並行實測<br/>B 限單一測試聊天室"]
+  D -->|是| E["4. 資料來源 A2<br/>Windows UI Automation 唯讀<br/>重點群組彈出獨立視窗"]
   E --> F{"讀得到測試訊息？<br/>漏訊可接受？"}
   F -->|否| F1["換來源或停在 POC<br/>不承諾讀全部歷史"]
   F -->|是| G["5. 預覽閘門 DRY_RUN=true<br/>本機看實際輸出"]
@@ -141,8 +142,8 @@ flowchart TD
 
 給 Agent 看的安裝說明（都是給 Agent 讀的，人不用自己啃）：
 
-- #1 給其他 Muse：[`docs/install-for-muse.md`](docs/install-for-muse.md) — Muse 怎麼引導 User、驗收、維護 SNS 專區與提醒閉環。
-- #2 給本機 AI Agent：[`docs/install-for-local-agent.md`](docs/install-for-local-agent.md) — 本機 Agent（例如 Antigravity / Gemini）怎麼在 Windows PC 實際安裝、驗證與去識別化回報。
+- #1 給其他 Muse：[`docs/INSTALL_FOR_MUSE_AGENT.md`](docs/INSTALL_FOR_MUSE_AGENT.md) — Muse 怎麼引導 User、驗收、維護 SNS 專區與提醒閉環。
+- #2 給本機 AI Agent：[`docs/INSTALL_FOR_LOCAL_AGENT.md`](docs/INSTALL_FOR_LOCAL_AGENT.md) — 本機 Agent（例如 Antigravity / Gemini）怎麼在 Windows PC 實際安裝、驗證與去識別化回報。
 - 詳細 Windows SOP：[`docs/ai-agent-install-guide.md`](docs/ai-agent-install-guide.md)
 
 需求：Rust >= 1.65（`src/main.rs` 用到 `let ... else`）。
@@ -155,7 +156,7 @@ flowchart TD
 ## 現況與限制（誠實版）
 
 - v0.1 是 POC 盤點工具：只找 LINE `.edb` / WeChat `.db` 等資料檔，不讀訊息內容。Windows LINE 與 WeChat 本機資料都是加密的，能不能在登入狀態下讀、怎麼讀，必須先用 User 指定的測試聊天室驗證，不能先承諾讀全部歷史。
-- 資料來源 F2：A Windows 通知列 + B 加密 DB 並行最小實測（Spike，B 限單一測試聊天室），實測後再拍板正式來源。
+- 資料來源定案 A2：Windows UI Automation（實機實測雙平台全通，A 通知列 0 則、B 加密 DB 風險高，見 review/08 與 review/09）。純唯讀、不模擬點擊/發送，過白名單與 PII Guardrail。
 - 程式尚未在本機編譯驗證（開發環境無 Rust 編譯器）；編譯報錯請貼回 issue / 維護者。
 
 ## 檔案
@@ -163,8 +164,8 @@ flowchart TD
 - `src/main.rs` — Rust daemon（std only，無外部套件）
 - `.env.example` — 設定範例（唯一設定方式）
 - `訊息格式-schema-v1.md` — inbox/events 與 state 格式
-- `docs/install-for-muse.md` — 安裝說明 #1（給其他 Muse）
-- `docs/install-for-local-agent.md` — 安裝說明 #2（給本機 AI Agent）
+- `docs/INSTALL_FOR_MUSE_AGENT.md` — 安裝說明 #1（給其他 Muse）
+- `docs/INSTALL_FOR_LOCAL_AGENT.md` — 安裝說明 #2（給本機 AI Agent）
 - `docs/ai-agent-install-guide.md` — Windows 安裝與驗證 SOP（詳細版）
 - `系統流程圖.md` — 指向本 README（單一事實來源）
 
@@ -189,7 +190,7 @@ OTP/驗證碼、密碼關鍵字後的值、信用卡號、身分證字號、台�
 ## Founder 定案 F1–F6（2026-12-20，review/03）
 
 - F1 AI：不用地端 AI，統一 Muse AI（雲端）；不經 GitHub 儲存。
-- F2 資料來源：A 通知列 + B 加密 DB 並行 Spike。A 測 UserNotificationListener 可見性/漏訊/群組名稱；B 限單一測試聊天室驗證登入狀態可讀性；比較漏訊、維護成本後拍板。
+- F2 資料來源已定案 A2 UI Automation（取代原 A/B Spike 計畫）；待補測：最小化/遮擋、版本更新 parser、獨立視窗去重。
 - F3 頻率：MUSE_ANALYZE_INTERVAL_SEC 預設 300（5 分鐘），可調 600；無新訊息不呼叫 AI。
 - F4 回復閉環：SNS 專區 TODO（含 suggested_reply）打勾 = 已回復，寫 state/ status=done + replied_at；以 platform+chat_id+message_id 防重複。
 - F5 PII Guardrail：daemon 內建、.env 開關；高危（OTP/密碼/API Key/卡號/身分證）預設 true，手機/Email 預設 false；黑名單整則丟棄；異常 fail-closed；事件標 pii_redacted/redacted_types，絕不留原文。單元測試規劃：各類正例遮罩、誤殺（日期/一般數字）、開關關閉行為、黑名單丟棄。
