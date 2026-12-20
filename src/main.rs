@@ -33,6 +33,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 mod pii;
 mod tray;
 mod uia;
+mod web;
 
 const MAX_SEEN_IDS: usize = 50_000;
 const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -218,7 +219,7 @@ fn parse_config(text: &str) -> Result<Config, String> {
     Ok(cfg)
 }
 
-fn json_escape(s: &str) -> String {
+pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -860,7 +861,18 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     if use_tray {
-        return tray::run_tray(cfg, run_once);
+        let ui_paths = web::UiPaths::from_config(&cfg);
+        let ui_url = match web::spawn_web_ui(ui_paths, web::DEFAULT_PORT) {
+            Ok(u) => {
+                println!("本機 SNS 專區 Dashboard 已啟動: {u}");
+                Some(u)
+            }
+            Err(e) => {
+                eprintln!("警告: {e}");
+                None
+            }
+        };
+        return tray::run_tray(cfg, run_once, ui_url);
     }
     let mut backoff_secs: u64 = 30;
     loop {
