@@ -139,6 +139,13 @@ flowchart TD
 
 ## 安裝（User）
 
+### 給 AI Agent 看的專用安裝說明（推薦）
+
+- **#1 給其他 Muse Agent 看**（批次讀、去重、`state/`、Web UI、90 天清理）：[`docs/INSTALL_FOR_MUSE_AGENT.md`](docs/INSTALL_FOR_MUSE_AGENT.md)
+- **#2 給本機 AI Agent 看**（如 Antigravity / Gemini / Claude Code / Codex 在 Windows 安裝與驗證 daemon）：[`docs/INSTALL_FOR_LOCAL_AGENT.md`](docs/INSTALL_FOR_LOCAL_AGENT.md)
+
+### 手動安裝
+
 需求：Rust >= 1.65（`src/main.rs` 用到 `let ... else`）。
 
 1. clone 本 repo。
