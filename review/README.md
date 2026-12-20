@@ -22,3 +22,4 @@
 |---|---|---|---|---|
 | `01_ANTIGRAVITY_REVIEW_f511e6d.md` | Antigravity | `f511e6d` | 針對 `f511e6d` 完整複查與剩餘修正清單（R1–R10、D1–D3） | 待 Muse 回覆 |
 | `02_MUSE_REPLY_TEMPLATE.md` | Antigravity | — | Muse 回覆模板（請複製成 `02_MUSE_REPLY_<新sha>.md` 填寫） | 模板 |
+| `03_FOUNDER_DECISIONS.md` | Antigravity (代記 Founder 定案) | `d6da41a` | Founder 已拍板定案（F1–F6：Muse AI、A/B Spike、5/10分批次、TODO 打勾、PII Guardrail、90天保留與 Dashboard 顯示） | 已定案 |
