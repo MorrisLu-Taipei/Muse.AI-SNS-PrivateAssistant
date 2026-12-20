@@ -875,6 +875,39 @@ fn run_once(
     )?;
     let seen_path = status_dir.join("seen-ids.txt");
     let (mut seen_order, mut seen_set) = load_seen(&seen_path);
+    // Seed stable dedup keys from already-persisted events/*.jsonl so upgrading from
+    // old sequence-based IDs never re-emits existing messages on the first scan.
+    let mut seen_backfilled = false;
+    if let Ok(entries) = fs::read_dir(&events_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&p) else {
+                continue;
+            };
+            for line in content.lines() {
+                let Some(plat) = web::extract_json_str(line, "platform") else { continue; };
+                let Some(chat_name) = web::extract_json_str(line, "chat_name") else { continue; };
+                let Some(sender) = web::extract_json_str(line, "sender") else { continue; };
+                let sent_at = web::extract_json_str(line, "sent_at").unwrap_or_default();
+                let Some(text) = web::extract_json_str(line, "text") else { continue; };
+                let norm_chat = uia::normalize_chat_name(&chat_name);
+                let norm_time = sent_at.trim().trim_end_matches(',').trim();
+                let cid = uia::fnv1a_64_hex(&[&plat, &norm_chat]);
+                let mid = uia::fnv1a_64_hex(&[&plat, &norm_chat, sender.trim(), norm_time, text.trim()]);
+                let dk = format!("{plat}:{cid}:{mid}");
+                if seen_set.insert(dk.clone()) {
+                    seen_order.push(dk);
+                    seen_backfilled = true;
+                }
+            }
+        }
+    }
+    if seen_backfilled {
+        let _ = save_seen(&seen_path, &seen_order);
+    }
     let mut new_lines: Vec<String> = Vec::new();
     let mut new_dedup_keys: HashSet<String> = HashSet::new();
     let mut pii_redacted_count = 0usize;

@@ -136,15 +136,21 @@ pub fn fnv1a_64_hex(parts: &[&str]) -> String {
 }
 
 /// Compute stable dedup key for an event: platform + chat_id + message_id.
+/// Deliberately excludes UIA scan `sequence` so scrolling, detaching windows, or
+/// new messages shifting tree indices NEVER re-emit existing messages with new IDs.
+/// Same (platform, normalized chat_name, sender, normalized time_label, text) == same event.
 pub fn make_event_ids(ev: &RawEvent) -> (String, String, String) {
-    let chat_id = fnv1a_64_hex(&[ev.platform, &ev.chat_name]);
+    let norm_chat = normalize_chat_name(&ev.chat_name);
+    let norm_time = ev.time_label.trim().trim_end_matches(',').trim();
+    let norm_sender = ev.sender.trim();
+    let norm_text = ev.text.trim();
+    let chat_id = fnv1a_64_hex(&[ev.platform, &norm_chat]);
     let message_id = fnv1a_64_hex(&[
         ev.platform,
-        &ev.chat_name,
-        &ev.sender,
-        &ev.time_label,
-        &ev.text,
-        &ev.sequence.to_string(),
+        &norm_chat,
+        norm_sender,
+        norm_time,
+        norm_text,
     ]);
     let dedup_key = format!("{}:{}:{}", ev.platform, chat_id, message_id);
     (chat_id, message_id, dedup_key)
@@ -705,10 +711,10 @@ mod tests {
     }
 
     #[test]
-    fn dedup_ids_are_deterministic_and_sensitive_to_sequence() {
+    fn dedup_ids_are_stable_across_sequence_and_trailing_comma() {
         let e1 = RawEvent {
             platform: "line",
-            chat_name: "Demo".to_string(),
+            chat_name: "Demo (5)".to_string(),
             sender: "Alice".to_string(),
             time_label: "下午 5:18".to_string(),
             text: "收到".to_string(),
@@ -717,10 +723,26 @@ mod tests {
             mentioned: false,
         };
         let e2 = RawEvent {
-            sequence: 2,
+            chat_name: "Demo".to_string(),
+            time_label: "下午 5:18,".to_string(),
+            sequence: 42,
             ..e1.clone()
         };
-        assert_eq!(make_event_ids(&e1).2, make_event_ids(&e1).2);
-        assert_ne!(make_event_ids(&e1).2, make_event_ids(&e2).2);
+        let e_diff_time = RawEvent {
+            time_label: "下午 5:19".to_string(),
+            ..e1.clone()
+        };
+        let e_diff_sender = RawEvent {
+            sender: "Bob".to_string(),
+            ..e1.clone()
+        };
+        let e_diff_text = RawEvent {
+            text: "收到喔".to_string(),
+            ..e1.clone()
+        };
+        assert_eq!(make_event_ids(&e1), make_event_ids(&e2));
+        assert_ne!(make_event_ids(&e1).2, make_event_ids(&e_diff_time).2);
+        assert_ne!(make_event_ids(&e1).2, make_event_ids(&e_diff_sender).2);
+        assert_ne!(make_event_ids(&e1).2, make_event_ids(&e_diff_text).2);
     }
 }
