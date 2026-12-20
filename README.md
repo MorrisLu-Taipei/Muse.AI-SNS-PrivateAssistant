@@ -28,7 +28,7 @@ flowchart LR
 - **不用 GitHub 當中繼、不用雲端儲存**：聊天原文不進 GitHub repo，避免明文上雲、Git 雙寫衝突、history 永久留存。daemon 只寫本機 `inbox/events/`，Muse 只寫 `state/`，兩邊永不同改同一檔。
 - **不用地端 AI，隱私邊界講清楚**：分析時會將白名單訊息送往雲端 AI API（不是零雲端）。所以進 inbox 前必做敏感資訊遮罩（OTP、密碼、卡號、身分證字號），黑名單聊天室永不收集。
 - **唯讀、不代發送**：daemon 沒有發送功能、沒有網路連線程式碼；白名單預設空 = 不收集任何聊天室。
-- **預覽閘門**：`DRY_RUN=true`（預設）只寫本機 `outbox/` 預覽，User 確認輸出無誤後才改 `false` 寫入 `inbox/events/`。
+- **預覽閘門**：`DRY_RUN=true`（預設）只寫本機 `outbox/` 預覽，User 確認輸出無誤、且先建立 `INBOX_DIR` 目錄後才改 `false`（盤點寫 `inbox/status/`，正式事件才寫 `inbox/events/`）。
 - **工作列小 icon**（規劃）：啟動 / 停止，點開 SNS 專區看有沒有裝好與目前狀態。
 
 ## 安裝（User）
@@ -51,4 +51,29 @@ flowchart LR
 - `src/main.rs` — Rust daemon（std only，無外部套件）
 - `.env.example` — 設定範例（唯一設定方式）
 - `訊息格式-schema-v1.md` — inbox/events 與 state 格式
-- `系統流程圖.md` — 與本 README 相同的流程圖（單一來源，避免兩份不一致時以 README 為準）
+- `系統流程圖.md` — 指向本 README（單一事實來源）
+
+## Windows 目錄權限（ACL）建議
+
+`outbox/`、`inbox/`、`state/` 只授權當前 Windows 使用者讀寫，避免同機其他帳號讀到。
+範例（請把路徑換成自己的，執行前先確認）：
+
+```bat
+icacls outbox /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"
+icacls inbox /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"
+icacls state /inheritance:r /grant:r "%USERNAME%:(OI)(CI)F"
+```
+
+## 敏感資訊遮罩規劃（v0.2 讀訊息前必做）
+
+進 `inbox/events/` 前、更在送雲端 AI API 前，至少遮罩/排除：
+OTP/驗證碼、密碼關鍵字後的值、信用卡號、身分證字號、台灣手機（可選）、黑名單聊天室整則排除。
+規則需附單元測試清單（正例遮罩、誤殺檢查如一般數字/日期不誤遮），未通過不啟用正式收集。
+雲端 AI 揭露：屆時 README 須列明送出欄位、供應商、是否保留對話；未定案前不宣稱零保留。
+
+## 架構決策（D1–D3，2026-12-20）
+
+- D1 資料來源：先驗證 Windows 通知列（Notification Listener）與官方 API 可行性；加密 `.edb`/WeChat DB 只做 User 指定測試聊天室的實驗 POC，不作正式承諾、不破解全歷史。
+- D2 監聽：v0.2 先短輪詢 `inbox/events/`（簡單、可攜）；穩定後評估 `ReadDirectoryChangesW`/`notify`，daemon 端 `READ_INTERVAL_SEC` 維持可調。
+- D3 雲端 AI：不用地端 AI（User 決定）；送出前遮罩，欄位/供應商/保留政策定案後寫入本節，未定案不收集正式訊息。
+- FileStorage 備註：盤點跳過 `FileStorage`（一般 DB 在 `Msg/`）；POC 實測若特定版本 DB 在其下再調整。

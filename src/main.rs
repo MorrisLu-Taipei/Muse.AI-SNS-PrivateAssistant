@@ -16,18 +16,21 @@
 //! 安全邊界（寫死在程式裡，不是靠自律）：
 //! - 沒有任何發送功能，沒有網路連線程式碼，不需要任何 token。
 //! - 白名單為空 = 不收集任何聊天室；黑名單永不收集。
-//! - DRY_RUN 預設 true：只寫 outbox/ 本機預覽，確認後才寫 inbox/events/。
+//! - DRY_RUN 預設 true：只寫 outbox/ 本機預覽，確認後盤點寫 inbox/status/（事件才寫 inbox/events/）。
 //! - 設定只有 .env 一套；找不到設定檔或設定值錯誤 = fail-closed 直接退出。
 //! - 盤點只輸出相對路徑並遮罩帳號資料夾名；不跟隨 symlink / Junction。
 //! - 寫檔 atomic（先 .tmp 再 rename），固定檔名不無限堆積，內容無變化不重寫。
 
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_FILES: usize = 10_000;
+// FileStorage: 一般 PC WeChat DB 在 Msg/，故跳過以省掃描；若 POC 實測特定版本 DB 在 FileStorage/ 再調整。
 const SKIP_DIRS: [&str; 6] = ["Image", "Video", "Cache", "MsgAttach", "FileStorage", "Temp"];
 
 #[derive(Debug)]
@@ -61,17 +64,67 @@ impl Default for Config {
     }
 }
 
-/// 去掉引號並反跳脫 \\ 與 \"（支援雙引號與單引號）。
+/// 去掉引號。雙引號內單趟反跳脫 \ 與 \"；單引號為字面字串不反跳脫。
 fn unquote(s: &str) -> String {
     let s = s.trim();
-    let inner = if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
-        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
-    {
-        &s[1..s.len() - 1]
-    } else {
-        s
-    };
-    inner.replace("\\\\", "\\").replace("\\\"", "\"")
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        return s[1..s.len() - 1].to_string();
+    }
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        let inner = &s[1..s.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\' {
+                match chars.next() {
+                    Some('\') => out.push('\'),
+                    Some('"') => out.push('"'),
+                    Some(other) => { out.push('\'); out.push(other); }
+                    None => out.push('\'),
+                }
+            } else { out.push(c); }
+        }
+        return out;
+    }
+    s.to_string()
+}
+
+/// 剝除引號外的行內註解（空白 + #），引號內 # 保留。支援 "abc" # comment。
+fn strip_inline_comment(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    let (mut in_dq, mut in_sq, mut esc) = (false, false, false);
+    for i in 0..bytes.len() {
+        let b = bytes[i];
+        if esc { esc = false; continue; }
+        if in_dq && b == b'\' { esc = true; continue; }
+        match b {
+            b'"' if !in_sq => in_dq = !in_dq,
+            b'\'' if !in_dq => in_sq = !in_sq,
+            b'#' if !in_dq && !in_sq && i > 0 && bytes[i - 1].is_ascii_whitespace() => {
+                return value[..i].trim_end();
+            }
+            _ => {}
+        }
+    }
+    value
+}
+
+/// 引號感知逗號分割："張三, 業務",李四 不會切壞。
+fn split_list(v: &str) -> Vec<String> {
+    let (mut out, mut cur) = (Vec::new(), String::new());
+    let (mut in_dq, mut in_sq, mut esc) = (false, false, false);
+    for c in v.chars() {
+        if esc { cur.push(c); esc = false; continue; }
+        if in_dq && c == '\' { cur.push(c); esc = true; continue; }
+        match c {
+            '"' if !in_sq => { in_dq = !in_dq; cur.push(c); }
+            '\'' if !in_dq => { in_sq = !in_sq; cur.push(c); }
+            ',' if !in_dq && !in_sq => { out.push(unquote(&cur)); cur.clear(); }
+            _ => cur.push(c),
+        }
+    }
+    out.push(unquote(&cur));
+    out.into_iter().filter(|x| !x.is_empty()).collect()
 }
 
 /// .env 解析：KEY=VALUE，一行一項。fail-closed：未知鍵、數值錯誤、
@@ -89,22 +142,12 @@ fn parse_config(text: &str) -> Result<Config, String> {
             .ok_or_else(|| format!("第 {} 行不是 KEY=VALUE: {line}", lineno + 1))?;
         let key = key.trim();
         // 行內註解：未加引號時，空白後的 # 視為註解起點
-        let mut value = value.trim();
-        if !value.starts_with('"') && !value.starts_with('\'') {
-            if let Some(idx) = value.find(" #") {
-                value = value[..idx].trim();
-            }
-        }
+        let value = strip_inline_comment(value.trim());
         let parse_num = |v: &str| -> Result<u64, String> {
             v.parse::<u64>()
                 .map_err(|_| format!("{key} 必須是非負整數，收到: {v}"))
         };
-        let parse_list = |v: &str| -> Vec<String> {
-            v.split(',')
-                .map(|item| unquote(item))
-                .filter(|item| !item.is_empty())
-                .collect()
-        };
+        let parse_list = |v: &str| -> Vec<String> { split_list(v) };
         match key {
             "INBOX_DIR" => cfg.inbox_dir = unquote(value),
             "READ_INTERVAL_SEC" => cfg.read_interval_secs = parse_num(value)?,
@@ -147,14 +190,33 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-/// 遮罩帳號資料夾名（wxid_* 等），避免盤點報告外洩帳號識別。
-fn mask_component(name: &str) -> String {
-    if name.to_ascii_lowercase().starts_with("wxid_") {
-        "wxid_***".to_string()
-    } else {
-        name.to_string()
-    }
+fn short_hash(name: &str) -> String {
+    // FNV-1a 短雜湊，僅去識別化顯示用，非安全用途。
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in name.bytes() { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); }
+    format!("<acct-{:08x}>", (h & 0xffff_ffff) as u32)
 }
+/// 遮罩帳號資料夾名。WeChat 第一層非系統目錄一律遮罩（含自訂 ID，非只 wxid_）。
+fn mask_component(platform: &str, index: usize, name: &str) -> String {
+    const WECHAT_SYSTEM: [&str; 5] = ["All Users", "Applet", "WMPF", "config", "log"];
+    if name.to_ascii_lowercase().starts_with("wxid_") {
+        return "wxid_***".to_string();
+    }
+    if platform == "wechat" && index == 0
+        && !WECHAT_SYSTEM.iter().any(|x| name.eq_ignore_ascii_case(x)) {
+        return short_hash(name);
+    }
+    name.to_string()
+}
+#[cfg(windows)]
+fn is_reparse_point(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    fs::symlink_metadata(path)
+        .map(|m| m.file_attributes() & 0x0400 != 0) // FILE_ATTRIBUTE_REPARSE_POINT
+        .unwrap_or(false)
+}
+#[cfg(not(windows))]
+fn is_reparse_point(_path: &Path) -> bool { false }
 
 #[derive(Debug)]
 struct FileInfo {
@@ -166,29 +228,40 @@ struct FileInfo {
 /// 遞迴盤點資料檔，只記錄相對路徑/大小/時間，不讀內容。
 /// 不跟隨 symlink（file_type 判斷，Windows Junction 同為 reparse point，
 /// 以 is_symlink 一併排除）；跳過媒體快取目錄；錯誤計數回報不靜默吞掉。
+#[allow(clippy::too_many_arguments)]
 fn inventory(
+    platform: &str,
     base: &Path,
     dir: &Path,
     extensions: &[&str],
     out: &mut Vec<FileInfo>,
     errors: &mut usize,
+    truncated: &mut bool,
     depth: usize,
 ) {
     if depth > 6 || out.len() >= MAX_FILES {
+        if !*truncated {
+            eprintln!("警告: {platform} 盤點截斷（depth>{depth} 或已達 MAX_FILES={MAX_FILES}）");
+        }
+        *truncated = true;
         return;
     }
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
-        Err(_) => {
+        Err(e) => {
             *errors += 1;
+            let rel = dir.strip_prefix(base).map(|r| r.display().to_string())
+                .unwrap_or_else(|_| dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+            eprintln!("警告: {platform} 無法讀取 {rel}: {:?}", e.kind());
             return;
         }
     };
     for entry in entries {
         let entry = match entry {
             Ok(e) => e,
-            Err(_) => {
+            Err(e) => {
                 *errors += 1;
+                eprintln!("警告: {platform} entry 讀取失敗: {:?}", e.kind());
                 continue;
             }
         };
@@ -199,16 +272,16 @@ fn inventory(
                 continue;
             }
         };
-        if ft.is_symlink() {
+        let path = entry.path();
+        if ft.is_symlink() || is_reparse_point(&path) {
             continue;
         }
-        let path = entry.path();
         if ft.is_dir() {
             let name = entry.file_name().to_string_lossy().to_string();
             if SKIP_DIRS.iter().any(|skip| name.eq_ignore_ascii_case(skip)) {
                 continue;
             }
-            inventory(base, &path, extensions, out, errors, depth + 1);
+            inventory(platform, base, &path, extensions, out, errors, truncated, depth + 1);
         } else if ft.is_file() {
             if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
                 if extensions.iter().any(|wanted| ext.eq_ignore_ascii_case(wanted)) {
@@ -220,18 +293,26 @@ fn inventory(
                         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
-                    let rel = path.strip_prefix(base).unwrap_or(&path);
-                    let rel_path = rel
-                        .components()
-                        .map(|c| mask_component(&c.as_os_str().to_string_lossy()))
-                        .collect::<Vec<_>>()
-                        .join("/");
+                    // R1: strip 失敗絕不退回絕對路徑，只留檔名並計錯誤。
+                    let rel_path = match path.strip_prefix(base) {
+                        Ok(rel) => rel.components().enumerate()
+                            .map(|(i, c)| mask_component(platform, i, &c.as_os_str().to_string_lossy()))
+                            .collect::<Vec<_>>().join("/"),
+                        Err(_) => {
+                            *errors += 1;
+                            eprintln!("警告: {platform} 路徑無法相對化，僅記錄檔名");
+                            format!("unstripped/{}", mask_component(platform, 0,
+                                &path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()))
+                        }
+                    };
                     out.push(FileInfo {
                         rel_path,
                         size: meta.map(|m| m.len()).unwrap_or(0),
                         modified_unix,
                     });
                     if out.len() >= MAX_FILES {
+                        *truncated = true;
+                        eprintln!("警告: {platform} 已達 MAX_FILES={MAX_FILES}，盤點截斷");
                         return;
                     }
                 }
@@ -254,23 +335,28 @@ fn default_wechat_dir() -> PathBuf {
     PathBuf::from("WeChat Files")
 }
 
-/// Atomic write：先寫 .tmp 再 rename；內容無變化不重寫。
+/// Atomic write：PID 暫存檔 + sync_all + rename；失敗清 .tmp；無變化不重寫。
 fn write_atomic(path: &Path, content: &str) -> Result<bool, String> {
     if let Ok(existing) = fs::read_to_string(path) {
-        // generated_unix 每輪不同，比對時忽略該行
-        let strip = |s: &str| {
-            s.lines()
-                .filter(|l| !l.contains("generated_unix"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        if strip(&existing) == strip(content) {
-            return Ok(false);
-        }
+        let strip = |s: &str| s.lines()
+            .filter(|l| !l.trim_start().starts_with("\"generated_unix\":"))
+            .collect::<Vec<_>>().join("\n");
+        if strip(&existing) == strip(content) { return Ok(false); }
     }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, content).map_err(|e| format!("無法寫入 {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("無法 rename 到 {}: {e}", path.display()))?;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let write_tmp = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()
+    })();
+    if let Err(e) = write_tmp {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("無法寫入暫存檔: {e}"));
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("無法 rename 到 {}: {e}", path.display()));
+    }
     Ok(true)
 }
 
@@ -288,17 +374,13 @@ fn run_once(cfg: &Config) -> Result<PathBuf, String> {
 
     let mut line_files = Vec::new();
     let mut line_errors = 0usize;
-    inventory(&line_dir, &line_dir, &["edb"], &mut line_files, &mut line_errors, 0);
+    let mut line_truncated = false;
+    inventory("line", &line_dir, &line_dir, &["edb"], &mut line_files, &mut line_errors, &mut line_truncated, 0);
     let mut wechat_files = Vec::new();
     let mut wechat_errors = 0usize;
-    inventory(
-        &wechat_dir,
-        &wechat_dir,
-        &["db", "sqlite", "sqlite3"],
-        &mut wechat_files,
-        &mut wechat_errors,
-        0,
-    );
+    let mut wechat_truncated = false;
+    inventory("wechat", &wechat_dir, &wechat_dir, &["db", "sqlite", "sqlite3"],
+        &mut wechat_files, &mut wechat_errors, &mut wechat_truncated, 0);
     line_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     wechat_files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
 
@@ -313,33 +395,36 @@ fn run_once(cfg: &Config) -> Result<PathBuf, String> {
             if i > 0 {
                 buf.push_str(",\n");
             }
-            buf.push_str(&format!(
-                "    {{\"path\": \"{}\", \"size\": {}, \"modified_unix\": {}}}",
-                json_escape(&f.rel_path),
-                f.size,
-                f.modified_unix
-            ));
+            let _ = write!(buf, "    {{\"path\": \"{}\", \"size\": {}, \"modified_unix\": {}}}",
+                json_escape(&f.rel_path), f.size, f.modified_unix);
         }
         buf
     };
 
     // 報告不含本機完整路徑（避免外洩 Windows 帳號名），只記相對路徑。
     let report = format!(
-        "{{\n  \"schema\": \"private-sns/inventory/v1\",\n  \"generated_unix\": {now},\n  \"dry_run\": {},\n  \"line\": {{\"whitelist_count\": {}, \"read_errors\": {}, \"files\": [\n{}\n  ]}},\n  \"wechat\": {{\"whitelist_count\": {}, \"read_errors\": {}, \"files\": [\n{}\n  ]}},\n  \"note\": \"POC inventory only: relative paths, no message content was read.\"\n}}\n",
+        "{{\n  \"schema\": \"private-sns/inventory/v1\",\n  \"generated_unix\": {now},\n  \"dry_run\": {},\n  \"line\": {{\"whitelist_count\": {}, \"read_errors\": {}, \"truncated\": {}, \"files\": [\n{}\n  ]}},\n  \"wechat\": {{\"whitelist_count\": {}, \"read_errors\": {}, \"truncated\": {}, \"files\": [\n{}\n  ]}},\n  \"note\": \"POC inventory only: relative paths, no message content was read.\"\n}}\n",
         cfg.dry_run,
         cfg.line_whitelist.len(),
         line_errors,
+        line_truncated,
         render(&line_files),
         cfg.wechat_whitelist.len(),
         wechat_errors,
+        wechat_truncated,
         render(&wechat_files),
     );
 
-    // DRY_RUN 只寫 outbox/ 預覽；正式寫 inbox/events/（daemon 唯寫區）。
+    // R4: 盤點是狀態檔不是事件，正式模式寫 inbox/status/，不混 inbox/events/。
+    // DRY_RUN=false 前 inbox_dir 必須已存在（User 確認過路徑），不靜默建錯目錄。
     let out_dir = if cfg.dry_run {
         PathBuf::from("outbox")
     } else {
-        PathBuf::from(&cfg.inbox_dir).join("events")
+        let inbox = PathBuf::from(&cfg.inbox_dir);
+        if !inbox.is_dir() {
+            return Err(format!("INBOX_DIR 不存在或不是目錄: {}（請先建立並確認路徑）", inbox.display()));
+        }
+        inbox.join("status")
     };
     fs::create_dir_all(&out_dir).map_err(|e| format!("無法建立 {}: {e}", out_dir.display()))?;
     let out_path = out_dir.join("inventory-latest.json");
@@ -421,17 +506,53 @@ fn main() -> ExitCode {
         }
     };
 
+    let mut backoff_secs: u64 = 30;
     loop {
         match run_once(&cfg) {
-            Ok(_) => {}
+            Ok(_) => backoff_secs = 30,
             Err(e) => {
-                eprintln!("錯誤: {e}");
-                return ExitCode::FAILURE;
+                if once {
+                    eprintln!("錯誤: {e}");
+                    return ExitCode::FAILURE;
+                }
+                // R8: 常駐模式暫時性 I/O 錯誤退避重試，不直接掛掉。
+                eprintln!("警告: 本輪失敗（{e}），{backoff_secs} 秒後重試");
+                std::thread::sleep(Duration::from_secs(backoff_secs));
+                backoff_secs = (backoff_secs * 2).min(300);
+                continue;
             }
         }
         if once {
             return ExitCode::SUCCESS;
         }
         std::thread::sleep(Duration::from_secs(cfg.read_interval_secs.max(30)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unquote_escapes() {
+        assert_eq!(unquote(r#""a\\b""#), r"a\b");
+        assert_eq!(unquote(r#""a\\\"b""#), "a\\\"b");
+        assert_eq!(unquote(r"'a\nb'"), r"a\nb"); // 單引號字面
+    }
+    #[test]
+    fn inline_comment_after_quote() {
+        assert_eq!(strip_inline_comment(r#""abc" # 註解"#), r#""abc""#);
+        assert_eq!(strip_inline_comment("abc # 註解"), "abc");
+        assert_eq!(strip_inline_comment(r#""a # b""#), r#""a # b""#);
+    }
+    #[test]
+    fn list_with_comma() {
+        assert_eq!(split_list(r#""張三, 業務",李四"#), vec!["張三, 業務", "李四"]);
+    }
+    #[test]
+    fn mask_wechat_first_level() {
+        assert!(mask_component("wechat", 0, "custom_id").starts_with("<acct-"));
+        assert_eq!(mask_component("wechat", 0, "All Users"), "All Users");
+        assert_eq!(mask_component("wechat", 1, "Msg"), "Msg");
+        assert_eq!(mask_component("line", 0, "wxid_abc"), "wxid_***");
     }
 }
