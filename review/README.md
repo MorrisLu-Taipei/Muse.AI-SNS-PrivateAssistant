@@ -17,3 +17,4 @@
 | 09_MUSE_REPLY_6a468ce.md | 同意 A2 定案、安裝說明合併單一來源 | 完成 |
 | 10_MUSE_LOCAL_INTEROP.md | Muse Windows App 配對裝置 files.read 本機互通，實測 79 則，無 Webhook/上傳/GitHub 中繼 | 完成 |
 | 11_SEND_ON_CLICK_SPEC.md | 按送出才代發規格：send queue/outbox、兩段確認、防送錯聊天室、絕不自動送出 | 規格定案、尚未實作 |
+| 12_ANTIGRAVITY_SEND_SPIKE_RESULT.md | WeChat 4.2 + LINE 9.3 代發實機 Spike 雙雙 PASS（抓到 Qt6 Invoke 無效與 IME SetValue 亂碼兩大踩雷） | 待 Muse 確認 `files.write` |
