@@ -5,9 +5,10 @@
 | 日期 | 版本 / 項目 | 摘要 |
 |---|---|---|
 | 2026-12-20 | v0.1 POC | Rust daemon 盤點版（只找 LINE / WeChat 本機資料檔位置，不讀訊息內容、不發送、不連網）；`.env` 設定、白名單預設空、預覽閘門 `DRY_RUN=true` |
-| 2026-12-20 | 架構定案 | 拿掉 GitHub 中繼與雲端儲存，改本機交接 `inbox/events/`（daemon 唯寫）與 `state/`（Muse 唯寫）分流，避免雙寫衝突；不用地端 AI，經遮罩的白名單欄位才送 Muse AI（雲端）分析 |
+| 2026-12-20 | 架構定案 | 拿掉 GitHub 中繼與雲端儲存，改本機交接 `inbox/events/`、`inbox/status/`（daemon 唯寫）與 `state/`（Muse 唯寫）分流，避免雙寫衝突；不用地端 AI，經遮罩的白名單欄位才送 Muse AI（雲端）分析 |
 | 2026-12-20 | Review 修正 | R1–R10、C1 編譯錯誤、S1–S3、Founder 決策 F1–F6（每 5 分鐘批次、TODO 打勾＝已回復、PII 遮罩開關、90 天保留）已對齊；系統架構圖與作業流程圖寫入本 README |
-| — | 尚未完成 | 資料來源 Spike（Windows 通知列 / 加密 DB 測試聊天室）、正式讀訊息、工作列小 icon；程式未在本環境編譯驗證（無 rustc），安裝時以本機編譯結果為準 |
+| 2026-12-20 | UI 規格 | Q1–Q6 回覆（`review/06_MUSE_UI_SPEC.md`）與 SNS 專區 Web UI 規劃（`docs/sns-web-ui-plan.md`）；90 天清理分工：daemon 清 `inbox/events/`、Muse 清 `state/` 的 done/dismissed、保護 pending |
+| 待完成 | 尚未完成 | 資料來源 Spike（Windows 通知列 / 加密 DB 測試聊天室）、正式讀訊息、工作列小 icon；程式未在本環境編譯驗證（無 rustc），安裝時以本機編譯結果為準 |
 
 ## 使用者情境故事：訊息很多，重要的卻漏回
 
@@ -52,6 +53,7 @@ flowchart TB
     end
     subgraph Handoff["本機交接（單向分工、永不同改一檔）"]
       EV["inbox/events/<br/>daemon 唯寫、append-only、atomic write"]
+      STATUS["inbox/status/<br/>daemon 唯寫、inventory + config-summary"]
       ST["state/<br/>Muse 唯寫<br/>pending / done / dismissed"]
       OUT["outbox/<br/>盤點 / 預覽輸出"]
     end
@@ -110,7 +112,7 @@ flowchart TD
   K -->|有| L["8. 送經遮罩欄位給 Muse AI<br/>判斷要不要回 + 建議回復"]
   L --> M["9. SNS 專區 TODO 提醒 User<br/>User 自己在 LINE / WeChat 回復"]
   M --> N["10. Dashboard 打勾 = 已回復<br/>寫 state/ done + replied_at"]
-  N --> O["11. 保留 90 天自動清理<br/>events 與 done/dismissed<br/>pending 不清"]
+  N --> O["11. 保留 90 天自動清理<br/>daemon 清 events、Muse 清 done/dismissed<br/>pending 不清"]
   O --> K
   J -.->|PC 離線 / 登入失效 / 讀取失敗| P["退避重試 + Dashboard 顯示異常<br/>不代發、不硬闖"]
   P -.-> J
@@ -124,7 +126,7 @@ flowchart TD
 | 每 5 分鐘（可調 10） | 批次讀新訊息；無新訊息不呼叫 AI | Muse |
 | 有待回時 | Dashboard TODO + 建議回復提醒 | Muse → User |
 | 回復後 | 打勾記錄已回復，避免重複提醒 | User → state/ |
-| 每天 / 定期 | 清理 90 天前 events 與已完成項目 | Muse |
+| 每天 / 定期 | 清理 90 天前 events（daemon）與 done/dismissed（Muse，保護 pending） | daemon / Muse |
 | 異常時 | 退避重試、Dashboard 顯示狀態 | daemon / Muse |
 
 ## 架構原則
@@ -182,5 +184,5 @@ OTP/驗證碼、密碼關鍵字後的值、信用卡號、身分證字號、台�
 - F3 頻率：MUSE_ANALYZE_INTERVAL_SEC 預設 300（5 分鐘），可調 600；無新訊息不呼叫 AI。
 - F4 回復閉環：SNS 專區 TODO（含 suggested_reply）打勾 = 已回復，寫 state/ status=done + replied_at；以 platform+chat_id+message_id 防重複。
 - F5 PII Guardrail：daemon 內建、.env 開關；高危（OTP/密碼/API Key/卡號/身分證）預設 true，手機/Email 預設 false；黑名單整則丟棄；異常 fail-closed；事件標 pii_redacted/redacted_types，絕不留原文。單元測試規劃：各類正例遮罩、誤殺（日期/一般數字）、開關關閉行為、黑名單丟棄。
-- F6 保留：RETENTION_DAYS 預設 90 自動清除 inbox/events/ 過期事件與 state/ 已完成（done/dismissed）項目；保護 pending 未完成 TODO 不清；0 = 手動清。Dashboard 唯讀顯示非機密參數（RETENTION_DAYS、MUSE_ANALYZE_INTERVAL_SEC、DRY_RUN、白/黑名單數量、PII 開關），不顯示憑證。
+- F6 保留：RETENTION_DAYS 預設 90：daemon 清除 inbox/events/ 過期事件、Muse 清除 state/ 已完成（done/dismissed）項目；保護 pending 未完成 TODO 不清；0 = 手動清。Dashboard 唯讀顯示非機密參數（RETENTION_DAYS、MUSE_ANALYZE_INTERVAL_SEC、DRY_RUN、白/黑名單數量、PII 開關），不顯示憑證。
 - FileStorage 備註：盤點跳過 FileStorage（一般 DB 在 Msg/）；POC 實測若特定版本 DB 在其下再調整。
