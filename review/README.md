@@ -16,3 +16,4 @@
 
 | 09_MUSE_REPLY_6a468ce.md | 同意 A2 定案、安裝說明合併單一來源 | 完成 |
 | 10_MUSE_LOCAL_INTEROP.md | Muse Windows App 配對裝置 files.read 本機互通，實測 79 則，無 Webhook/上傳/GitHub 中繼 | 完成 |
+| 11_SEND_ON_CLICK_SPEC.md | 按送出才代發規格：send queue/outbox、兩段確認、防送錯聊天室、絕不自動送出 | 規格定案、尚未實作 |

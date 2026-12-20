@@ -16,26 +16,27 @@
 | 2026-12-20 | UI 規格 | Q1–Q6 回覆（`review/06_MUSE_UI_SPEC.md`）與 SNS 專區 Web UI 規劃（`docs/sns-web-ui-plan.md`）；90 天清理分工：daemon 清 `inbox/events/`、Muse 清 `state/` 的 done/dismissed、保護 pending |
 | 2026-12-20 | 資料來源定案 | A2 Windows UI Automation 為 v0.2 主路線（review/08 實機、review/09 確認）；安裝說明合併單一來源 `docs/INSTALL_FOR_*` |
 | 2026-12-20 | 本機互通定案 | 系統架構圖與作業流程圖更新：雲端 Muse 經 User 本機 Muse Windows App 配對裝置 `files.read` 直接唯讀本機 inbox；不用 GitHub 中繼、不用 Webhook、不用手動上傳（review/10，實測 79 則） |
+| 2026-12-20 | 代發規格定案 | User 在 SNS 專區按送出才代發（send queue / outbox、兩段確認、防送錯聊天室、絕不自動送出）；規格見 `review/11_SEND_ON_CLICK_SPEC.md`，尚未實作，daemon 目前仍唯讀收集 |
 | 待完成 | 尚未完成 | v0.2 A2 UI Automation 實作、正式讀訊息、工作列小 icon；程式未在本環境編譯驗證（無 rustc），安裝時以本機編譯結果為準 |
 
 ## 使用者情境故事：訊息很多，重要的卻漏回
 
 ### 問題
 
-User 每天在 LINE 和 WeChat 之間切換：客戶問報價、家人約時間、群組裡有人 @ 他。訊息一多，真正需要回復的那幾則就被洗掉；等想起來，已經過了半天。更麻煩的是，他不想把私人聊天整包上傳雲端，也不想讓任何程式代替他發訊息——回什麼、什麼時候回，應該由他自己決定。
+User 每天在 LINE 和 WeChat 之間切換：客戶問報價、家人約時間、群組裡有人 @ 他。訊息一多，真正需要回復的那幾則就被洗掉；等想起來，已經過了半天。更麻煩的是，他不想把私人聊天整包上傳雲端，也不想讓任何程式自己決定代替他發訊息——回什麼、什麼時候回，應該由他自己決定；但每則都切回 LINE / WeChat 貼上又很煩，他希望在 SNS 專區寫好、按送出，系統才照他核准的文字代發。
 
 ### 故事
 
 早上，User 在 `.env` 裡只填了三個他最在意的聊天室白名單，啟動工作列小 icon。daemon 安靜地在本機唯讀收集這些聊天室的新訊息，先過黑名單與敏感資訊遮罩（驗證碼、密碼、卡號先擋下），第一次先寫進預覽區讓他檢查：確認沒有多收、沒有漏遮，他才打開正式交接。
 
-之後每 5 分鐘，本機 Muse 批次讀一次新訊息（沒有新訊息就不呼叫 AI）。中午休息時，User 打開 SNS 專區 Dashboard，看到三件待回覆：客戶的報價確認附了建議回復草稿、家人的聚餐時間、群組裡的一句提問。他改了兩句話，自己在 LINE 回覆客戶，回到 Dashboard 打勾——系統記下他已回復，不再重複提醒。晚上他再看一次，只剩一件不急的事，安心關機。
+之後每 5 分鐘，本機 Muse 批次讀一次新訊息（沒有新訊息就不呼叫 AI）。中午休息時，User 打開 SNS 專區 Dashboard，看到三件待回覆：客戶的報價確認附了建議回復草稿、家人的聚餐時間、群組裡的一句提問。他改了兩句話，在 Dashboard 按「送出」、確認平台與聊天室無誤，系統才把他核准的文字代發到 LINE，送後回讀驗證成功就自動打勾——系統記下他已回復，不再重複提醒。晚上他再看一次，只剩一件不急的事，安心關機。
 
 ### 怎麼解決
 
 - **只收白名單**：沒指定的聊天室一律不收，黑名單再排除敏感對象。
 - **資料不出本機儲存**：daemon 與 Muse 只在本機 `inbox/events/` 與 `state/` 交接，不經 GitHub、不上雲端儲存；只有經遮罩的白名單欄位送 Muse AI 分析。
 - **先預覽再放行**：首次啟用先看本機預覽輸出，確認無誤才正式收集。
-- **只提醒、不代發**：Muse 給待回覆清單與建議回復，User 自己回、打勾結案，系統記錄回復狀態避免重複提醒。
+- **按送出才代發、絕不自動送出**：Muse 給待回覆清單與建議回復草稿；User 編輯後按送出並二次確認，系統才經本機 send queue 代發，送前防送錯聊天室檢查、送後回讀驗證。沒按送出就永遠不送（規格 `review/11_SEND_ON_CLICK_SPEC.md`，尚未實作）。
 - **給其他 User 用**：每人改自己的 `.env`（白名單、間隔、保留天數）即可安裝，不用建私人 repo、不用共用資料。
 
 > 現況提醒：v0.1 仍是盤點 POC，上述故事是目標情境；資料來源已定案 A2（Windows UI Automation，實機雙平台全通，見 review/08），v0.2 實作後才啟用正式讀訊息。
@@ -45,14 +46,14 @@ User 每天在 LINE 和 WeChat 之間切換：客戶問報價、家人約時間�
 
 ## 系統架構圖
 
-誰跟誰連、資料放哪、邊界在哪，一張看完。重點：daemon 只寫本機 `inbox/`；雲端 Muse 透過 User 本機 **Muse Windows App 配對裝置**的 `files.read` 直接唯讀本機檔案。**不用 GitHub 中繼、不用 Webhook、不用手動上傳、不用另外進雲端 inbox**；只有經遮罩的白名單欄位供 Muse AI 分析，不用地端 AI。
+誰跟誰連、資料放哪、邊界在哪，一張看完。重點：daemon 收集只寫本機 `inbox/`；雲端 Muse 透過 User 本機 **Muse Windows App 配對裝置**的 `files.read` 直接唯讀本機檔案。代發（規格定案、尚未實作）走本機 `outbox/send-queue/`：User 在 Dashboard 按送出核准後，daemon sender 才送，絕不自動送出。**不用 GitHub 中繼、不用 Webhook、不用手動上傳、不用另外進雲端 inbox**；只有經遮罩的白名單欄位供 Muse AI 分析，不用地端 AI。
 
 ```mermaid
 flowchart TB
   subgraph PC["User 本機 PC（不開入站埠）"]
     direction TB
     LINE["LINE / WeChat<br/>User 已登入"]
-    subgraph Daemon["Rust daemon（唯讀、無發送、無網路）"]
+    subgraph Daemon["Rust daemon（收集唯讀、無網路；sender 預設關閉）"]
       CFG[".env 設定<br/>白名單 / 黑名單 / 間隔 / PII 開關"]
       SRC["資料來源 A2 定案<br/>Windows UI Automation 唯讀"]
       FLT["過濾層<br/>白名單 + 黑名單排除<br/>PII Guardrail 遮罩 + 去重"]
@@ -64,6 +65,8 @@ flowchart TB
       STATUS["inbox/status/<br/>daemon 唯寫、inventory + config-summary"]
       ST["state/<br/>Muse 唯寫<br/>pending / done / dismissed"]
       OUT["outbox/<br/>盤點 / 預覽輸出"]
+      SQ["outbox/send-queue/<br/>Muse 唯寫、User 按送出才產生<br/>一檔一則、10 分鐘過期"]
+      SLOG["state/send-log/<br/>daemon 唯寫送出結果"]
     end
     APP["Muse Windows App<br/>User PC 配對裝置<br/>檔案存取經 User 授權"]
     TRAY["工作列小 icon<br/>啟動 / 停止 / 開 Dashboard"]
@@ -71,6 +74,9 @@ flowchart TB
     GATE -->|確認後 DRY_RUN=false| EV
     GATE -->|盤點 / 狀態| STATUS
     GATE -->|預覽| OUT
+    SQ -->|SEND_ENABLED=true 才讀<br/>防送錯檢查全過| SENDER["sender 模組（規格、未實作）<br/>輸入 + 送出 + 回讀驗證"]
+    SENDER -->|僅 User 核准文字| LINE
+    SENDER --> SLOG
     EV -.->|本機檔案，不上傳| APP
     STATUS -.->|本機檔案，不上傳| APP
   end
@@ -81,6 +87,8 @@ flowchart TB
     READ --> BATCH --> UI
   end
   APP <-->|配對裝置通道<br/>非 GitHub / 非 Webhook / 非手動上傳| READ
+  UI -->|User 按送出 + 二次確認<br/>絕不自動送出| SQ
+  SLOG -.->|sent / failed / aborted / unknown| UI
   UI -->|打勾 = 已回復| ST
   BATCH --> ST
   TRAY -.-> UI
@@ -98,7 +106,8 @@ flowchart TB
 
 > **本機互通（已實機驗證）**：Muse Windows App 把 User PC 配對成裝置，雲端 Muse 透過配對裝置的 `files.read` 直接唯讀本機 `inbox/events/` 與 `inbox/status/`（不改 events/、不讀 `.env`）。不需要 Webhook、不需要手動上傳、不需要 GitHub 中繼。2026-12-20 實測讀到 79 則（LINE 76、WeChat 3，`pii_redacted=true` 1 則），SNS 專區 TODO 已產生。詳見 `review/10_MUSE_LOCAL_INTEROP.md`。
 
-| 發送 | daemon 與 Muse 都不代發 LINE / WeChat，User 自己回 |
+| 發送 | 僅 User 在 Dashboard 按送出 + 二次確認後，經本機 `outbox/send-queue/` 代發（規格 review/11，尚未實作）；建議回復永不自動送出，`approved_by` 非 `user_click` 一律拒絕 |
+| 防送錯 | 白名單 + 視窗身分精確相符 + 輸入框為空 + 貼上回讀逐字相符，任一不過就中止不送；送後回讀驗證，結果 unknown 禁止自動重送 |
 
 ## 作業流程圖
 
@@ -125,11 +134,14 @@ flowchart TD
   K -->|無| K1["不呼叫 AI，安靜等待"]
   K1 --> K
   K -->|有| L["8. Muse 用經遮罩欄位分析<br/>判斷要不要回 + 建議回復"]
-  L --> M["9. SNS 專區 TODO 提醒 User<br/>User 自己在 LINE / WeChat 回復"]
-  M --> N["10. Dashboard 打勾 = 已回復<br/>寫 state/ done + replied_at"]
-  N --> O["11. 保留 90 天自動清理<br/>daemon 清 events、Muse 清 done/dismissed<br/>pending 不清"]
+  L --> M["9. SNS 專區 TODO 提醒 User<br/>User 編輯回復、按送出 + 二次確認<br/>（不按就永遠不送）"]
+  M --> M2{"10. send queue 防送錯檢查<br/>白名單 / 視窗身分 / 輸入框 / 回讀<br/>全過？（規格 review/11、未實作）"}
+  M2 -->|否| M3["中止不送、TODO 維持 pending<br/>Dashboard 顯示原因"]
+  M3 --> M
+  M2 -->|是| N["11. 代發 + 送後回讀驗證<br/>成功才打勾 = 已回復<br/>寫 state/ done + replied_at"]
+  N --> O["12. 保留 90 天自動清理<br/>daemon 清 events、Muse 清 done/dismissed<br/>pending 不清"]
   O --> K
-  J -.->|PC 離線 / 登入失效 / 讀取失敗| P["退避重試 + Dashboard 顯示異常<br/>不代發、不硬闖"]
+  J -.->|PC 離線 / 登入失效 / 讀取失敗| P["退避重試 + Dashboard 顯示異常<br/>不硬送、不硬闖"]
   P -.-> J
 ```
 
@@ -140,7 +152,8 @@ flowchart TD
 | 持續 | 唯讀收集白名單訊息、遮罩、寫 inbox/events/ | daemon |
 | 每 5 分鐘（可調 10） | 雲端 Muse 經本機 Muse App 配對裝置 `files.read` 直接讀 `inbox/events/`、`inbox/status/`；無新訊息不呼叫 AI；不用 GitHub / Webhook / 上傳 | Muse |
 | 有待回時 | Dashboard TODO + 建議回復提醒 | Muse → User |
-| 回復後 | 打勾記錄已回復，避免重複提醒 | User → state/ |
+| 回復時 | User 在 Dashboard 按送出核准，daemon sender 防送錯檢查後代發並回讀驗證；絕不自動送出 | User → send queue → daemon |
+| 回復後 | 打勾記錄已回復，避免重複提醒 | User / 代發成功 → state/ |
 | 每天 / 定期 | 清理 90 天前 events（daemon）與 done/dismissed（Muse，保護 pending） | daemon / Muse |
 | 異常時 | 退避重試、Dashboard 顯示狀態 | daemon / Muse |
 
@@ -148,7 +161,7 @@ flowchart TD
 
 - **不用 GitHub 當中繼、不用雲端儲存**：聊天原文不進 GitHub repo，避免明文上雲、Git 雙寫衝突、history 永久留存。daemon 只寫本機 `inbox/events/`，Muse 只寫 `state/`，兩邊永不同改同一檔。
 - **不用地端 AI，隱私邊界講清楚**：分析統一使用 Muse AI（雲端），不用地端 AI；不經 GitHub 儲存，會送經遮罩的白名單訊息欄位給 Muse AI。所以進 inbox 前必做敏感資訊遮罩（OTP、密碼、卡號、身分證字號），黑名單聊天室永不收集。
-- **唯讀、不代發送**：daemon 沒有發送功能、沒有網路連線程式碼；白名單預設空 = 不收集任何聊天室。
+- **收集唯讀、代發僅限按送出**：收集器沒有發送功能、沒有網路連線程式碼；白名單預設空 = 不收集任何聊天室。代發 sender 為獨立模組、預設關閉（`SEND_ENABLED=false`），只送 User 在 Dashboard 按送出核准的文字，絕不自動送出（規格 `review/11_SEND_ON_CLICK_SPEC.md`，尚未實作）。
 - **預覽閘門**：`DRY_RUN=true`（預設）只寫本機 `outbox/` 預覽，User 確認輸出無誤、且先建立 `INBOX_DIR` 目錄後才改 `false`（盤點寫 `inbox/status/`，正式事件才寫 `inbox/events/`）。
 - **工作列小 icon**（規劃）：啟動 / 停止，點開 SNS 專區看有沒有裝好與目前狀態。
 
@@ -172,7 +185,7 @@ flowchart TD
 - **平台支援**：目前 `v0.2.0` 正式支援 **Windows**（A2 UI Automation 唯讀收集 + 本地 PII Guardrail + TigerAI 工作列小 icon）。**macOS 暫不官方實作**（`cargo check` / `cargo test` 可編譯，但抓訊息與 Menu Bar icon 留待有 Mac 環境的貢獻者以 `AXUIElement` + `NSStatusBar` 實作並歡迎 PR）。
 
 - v0.1 是 POC 盤點工具：只找 LINE `.edb` / WeChat `.db` 等資料檔，不讀訊息內容。Windows LINE 與 WeChat 本機資料都是加密的，能不能在登入狀態下讀、怎麼讀，必須先用 User 指定的測試聊天室驗證，不能先承諾讀全部歷史。
-- 資料來源定案 A2：Windows UI Automation（實機實測雙平台全通，A 通知列 0 則、B 加密 DB 風險高，見 review/08 與 review/09）。純唯讀、不模擬點擊/發送，過白名單與 PII Guardrail。
+- 資料來源定案 A2：Windows UI Automation（實機實測雙平台全通，A 通知列 0 則、B 加密 DB 風險高，見 review/08 與 review/09）。收集純唯讀、不模擬點擊，過白名單與 PII Guardrail；代發僅限 User 按送出核准（review/11 規格、尚未實作），sender 送前防送錯檢查、送後回讀驗證。
 - 程式尚未在本機編譯驗證（開發環境無 Rust 編譯器）；編譯報錯請貼回 issue / 維護者。
 
 ## 檔案
@@ -209,6 +222,7 @@ OTP/驗證碼、密碼關鍵字後的值、信用卡號、身分證字號、台�
 - F2 資料來源已定案 A2 UI Automation（取代原 A/B Spike 計畫）；待補測：最小化/遮擋、版本更新 parser、獨立視窗去重。
 - F3 頻率：MUSE_ANALYZE_INTERVAL_SEC 預設 300（5 分鐘），可調 600；無新訊息不呼叫 AI。
 - F4 回復閉環：SNS 專區 TODO（含 suggested_reply）打勾 = 已回復，寫 state/ status=done + replied_at；以 platform+chat_id+message_id 防重複。
+- F7 代發（2026-12-20 核准、規格 review/11、尚未實作）：User 在 SNS 專區按送出 + 二次確認才代發，經本機 outbox/send-queue；絕不自動送出（approved_by 只能 user_click）、防送錯聊天室檢查全過才送、送後回讀驗證、unknown 不重送、SEND_ENABLED 預設關閉 + kill switch。
 - F5 PII Guardrail：daemon 內建、.env 開關；高危（OTP/密碼/API Key/卡號/身分證）預設 true，手機/Email 預設 false；黑名單整則丟棄；異常 fail-closed；事件標 pii_redacted/redacted_types，絕不留原文。單元測試規劃：各類正例遮罩、誤殺（日期/一般數字）、開關關閉行為、黑名單丟棄。
 - F6 保留：RETENTION_DAYS 預設 90：daemon 清除 inbox/events/ 過期事件、Muse 清除 state/ 已完成（done/dismissed）項目；保護 pending 未完成 TODO 不清；0 = 手動清。Dashboard 唯讀顯示非機密參數（RETENTION_DAYS、MUSE_ANALYZE_INTERVAL_SEC、DRY_RUN、白/黑名單數量、PII 開關），不顯示憑證。
 - FileStorage 備註：盤點跳過 FileStorage（一般 DB 在 Msg/）；POC 實測若特定版本 DB 在其下再調整。
