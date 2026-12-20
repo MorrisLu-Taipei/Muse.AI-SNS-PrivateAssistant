@@ -1,7 +1,7 @@
 # 安裝與驗證說明 #2：給本機 AI Agent 看（Windows）
 
 - **適用對象**：執行在使用者 Windows PC 上的 **本機 AI Agent**（例如 Antigravity / Gemini、Claude Code、Codex、Cursor 等）
-- **對應基準**：commit `b192070`（`main`）
+- **對應基準**：`main`（`v0.6.0` 待雲端定版驗收）
 - **配套文件**：若要了解 Muse 側（批次分析、`state/`、SNS 專區 Web UI）的對接規則，請看 [`INSTALL_FOR_MUSE_AGENT.md`](INSTALL_FOR_MUSE_AGENT.md)
 - **實機參考報告**：[`../review/07_ANTIGRAVITY_REAL_MACHINE_TEST_57133b8.md`](../review/07_ANTIGRAVITY_REAL_MACHINE_TEST_57133b8.md)
 
@@ -58,7 +58,7 @@ rustc --version
 cargo --version
 ```
 
-> 註：v0.1 為純 `std` 零外部相依，已實測 `rustc 1.100.1` GNU 內建 linker 可直接編譯通過，免裝 VS Build Tools。
+> 註：本專案使用 `windows 0.58`（無其他第三方相依），GitHub Actions `windows-latest` 已實測可直接編譯通過。
 > 註：由於加了 `--no-modify-path`，新開終端機可用 `%USERPROFILE%\.cargo\bin\cargo.exe` 呼叫。
 
 ### Step 4：編譯、靜態檢查與單元測試
@@ -75,7 +75,7 @@ cargo build --release; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 通過標準：
 - `cargo check`：0 errors / 0 warnings
 - `cargo clippy -- -D warnings`：0 errors / 0 warnings
-- `cargo test`：**6 passed; 0 failed**
+- `cargo test`：**51 passed; 0 failed**（含最新規則與權限測試）
 - `cargo build --release`：exit code `0`
 
 > **PowerShell 5.1 提醒**：不要對 `cargo` 用 `2>&1` 判斷成敗（`cargo` 進度輸出在 stderr，會被 PS 5.1 包成 `NativeCommandError`）；請一律看 `$LASTEXITCODE`。

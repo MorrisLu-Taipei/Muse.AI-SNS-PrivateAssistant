@@ -43,7 +43,7 @@ flowchart LR
   "schema": "private-sns/send-command/v1",
   "command_id": "uuid-v4",
   "platform": "line",
-  "chat_id": "b74a15a26e85d27a",
+  "chat_id": "<example_chat_id_hex>",
   "chat_name": "範例聊天室",
   "reply_to_message_id": "9bb85d8b34291d34",
   "text": "User 按送出當下的最終文字",

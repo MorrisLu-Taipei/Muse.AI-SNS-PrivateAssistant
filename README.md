@@ -10,8 +10,8 @@
 
 | 日期 | 版本 / 項目 | 摘要 |
 |---|---|---|
-| 2026-12-20 | v0.4.1 | 詐騙自動回覆規則：邀請加入群組／換群類詐騙訊息，`approved_by=user_rule_scam_warning` 授權自動回覆「是詐騙訊息 [From Muse AI]」，同一波只回一次；`send_allow_scam_warning_rule` 開關預設關閉，需 User 在 `.env` 開啟後才啟用（目前尚未開啟）；支援引用原訊息回覆 `quote_text` |
-| 2026-12-20 | v0.3.0 實機測通 | daemon v0.3.0 正式收集（103 則：LINE 95、WeChat 8，read_errors=0）；雲端 Muse 每 5 分鐘經配對裝置 `files.read` 讀新增段，匯入前做上下文 review（同聊天室最近 8 則）把建議回復預填 SNS 專區訊息框；User 按送出後 Muse `files.write` 寫 `outbox/send-queue/*.json`，daemon 防送錯檢查後代發，2026-12-20 18:22 回報 `status=sent` 並回讀確認，全鏈路驗證完成；PC 離線時本輪跳過、游標不前進，上線後自動補讀 |
+| 2026-12-21 | v0.6.0（待雲端定版驗收） | Tick 批次送出流程（`confirm` 勾選後批次排入、`auto` 僅處理新訊息）、詐騙引用回覆實機成功（Qt6 `LcListView` 滾輪捲動 + 誤判防詐公告排除）、監看設定 `monitored-chats.json` → `ack` 同步、保留 14/90 天與 CSV 匯出規劃、日期今天 + 14 天拉桿、略過放回全部訊息、移除打勾按鈕、聊天室下拉列聊天室名稱、深色金邊 3 秒倒數彈窗＋焦點歸還、lesson learn 與同步契約更新 |
+| 2026-12-21 | v0.5.1 | UIA 規則引擎、四級權限（`hidden`/`read`/`confirm`/`auto`）、帳號守衛、結構化 `error_code`、重試 3 次（`unknown` 禁重送）、獨立視窗優先（找不到才喚醒主視窗）、可選本機 MCP（預設關閉）、Dashboard port `8899` |
 
 ## 使用者情境故事：訊息很多，重要的卻漏回
 
@@ -33,7 +33,7 @@ User 每天在 LINE 和 WeChat 之間切換：客戶問報價、家人約時間�
 - **按送出才代發、絕不自動送出**：Muse 給待回覆清單與建議回復草稿；User 編輯後按送出並二次確認，系統才經本機 send queue 代發，送前防送錯聊天室檢查、送後回讀驗證。沒按送出就永遠不送（規格 `review/11_SEND_ON_CLICK_SPEC.md`，2026-12-20 18:22 實機送出驗證成功）。
 - **給其他 User 用**：每人改自己的 `.env`（白名單、間隔、保留天數）即可安裝，不用建私人 repo、不用共用資料。
 
-> 現況：daemon v0.3.0 已實機測通——正式收集、每 5 分鐘 Muse 讀取、上下文 review 建議預填、User 按送出代發、送後回讀確認（2026-12-20 18:22 `status=sent`）。
+> 現況：實機引用回覆已驗證通過（2026-12-21 `status=sent`、`attempts=1`），目前版本號由雲端 Muse 控管定版 `v0.6.0`（本機已推送功能與文件待雲端驗收；repo 維持 private 待 Morris 拍板公開）。
 
 給其他 User 使用的個人 LINE / WeChat AI 特助（開發中，測試完成後可公開）。
 程式 repo：https://github.com/MorrisLu-Taipei/Muse.AI-SNS-PrivateAssistant
@@ -189,7 +189,7 @@ flowchart TB
 
 > **本機互通（已實機驗證）**：Muse Windows App 把 User PC 配對成裝置，雲端 Muse 透過配對裝置的 `files.read` 直接唯讀本機 `inbox/events/` 與 `inbox/status/`（不改 events/、不讀 `.env`）。不需要 Webhook、不需要手動上傳、不需要 GitHub 中繼。2026-12-20 實測讀到 79 則（LINE 76、WeChat 3，`pii_redacted=true` 1 則），SNS 專區 TODO 已產生。詳見 `review/10_MUSE_LOCAL_INTEROP.md`。
 
-| 發送 | 僅 User 在 Dashboard 按送出 + 二次確認後，經本機 `outbox/send-queue/` 代發（規格 review/11，尚未實作）；建議回復永不自動送出，`approved_by` 非 `user_click` 一律拒絕 |
+| 發送 | 支援 Tick 批次送出：`confirm` 勾選後按送出寫 `outbox/send-queue/`（`approved_by=user_click`）；`auto` 僅對新訊息自動送出；送前 3 秒倒數提示＋防送錯檢查＋滾輪引用捲動，送後回讀驗證，`unknown` 禁重送 |
 | 防送錯 | 白名單 + 視窗身分精確相符 + 輸入框為空 + 貼上回讀逐字相符，任一不過就中止不送；送後回讀驗證，結果 unknown 禁止自動重送 |
 
 ## 作業流程圖
@@ -265,11 +265,11 @@ flowchart TD
 
 ## 現況與限制（誠實版）
 
-- **平台支援**：目前 `v0.2.0` 正式支援 **Windows**（A2 UI Automation 唯讀收集 + 本地 PII Guardrail + TigerAI 工作列小 icon）。**macOS 暫不官方實作**（`cargo check` / `cargo test` 可編譯，但抓訊息與 Menu Bar icon 留待有 Mac 環境的貢獻者以 `AXUIElement` + `NSStatusBar` 實作並歡迎 PR）。
+- **平台支援**：目前正式支援 **Windows**（A2 UI Automation 唯讀收集 + 本地 PII Guardrail + TigerAI 工作列小 icon + 本機管理者 Dashboard `http://127.0.0.1:8899/` + 實機驗證過的引用代發與 3 秒倒數彈窗）。**macOS 暫不官方實作**（留待有 Mac 環境的貢獻者以 `AXUIElement` + `NSStatusBar` 實作並歡迎 PR）。
 
-- v0.1 是 POC 盤點工具：只找 LINE `.edb` / WeChat `.db` 等資料檔，不讀訊息內容。Windows LINE 與 WeChat 本機資料都是加密的，能不能在登入狀態下讀、怎麼讀，必須先用 User 指定的測試聊天室驗證，不能先承諾讀全部歷史。
-- 資料來源定案 A2：Windows UI Automation（實機實測雙平台全通，A 通知列 0 則、B 加密 DB 風險高，見 review/08 與 review/09）。收集純唯讀、不模擬點擊，過白名單與 PII Guardrail；代發僅限 User 按送出核准（review/11 規格、尚未實作），sender 送前防送錯檢查、送後回讀驗證。
-- 程式尚未在本機編譯驗證（開發環境無 Rust 編譯器）；編譯報錯請貼回 issue / 維護者。
+- 資料來源定案 A2：Windows UI Automation（收集純唯讀、不解密加密 DB、不碰金鑰；過白名單、黑名單與 PII Guardrail）。
+- 保留與匯出規劃：全部訊息 **14 天滾動**、建議與已回復 **90 天**；CSV 匯出保存規劃由本機 daemon 執行（目前規劃中，暫不實作）。
+- GitHub Actions CI（`windows-latest`）已連續通過 `cargo check`、`cargo clippy -- -D warnings`、`cargo test`（51 passed）、`cargo build --release`。
 
 ## 檔案
 

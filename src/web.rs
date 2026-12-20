@@ -1058,7 +1058,12 @@ const INDEX_HTML: &str = r##"<!doctype html>
   <section class="status-bar" id="summary-bar"></section>
 
   <section id="panel-muse">
-    <div class="muted-hint" style="margin-bottom:10px;">顯示雲端 Muse 讀取上下文後整理出的建議回覆（資料來源：<code>state/suggestions.jsonl</code>；維持本機零連網、無本機 AI）。</div>
+    <div class="toolbar" style="margin-bottom:10px;">
+      <button type="button" id="btn-muse-select-all">全選</button>
+      <button type="button" id="btn-muse-clear">清除勾選</button>
+      <button type="button" id="btn-muse-batch-done" class="primary">Tick 批次送出／標記完成（0）</button>
+      <span class="muted-hint">建議回覆預設走 Tick 勾選確認後批次處理；<code>auto</code> 權限新訊息仍自動執行。資料來源：<code>state/suggestions.jsonl</code>。</span>
+    </div>
     <div id="muse-list"></div>
   </section>
 
@@ -1089,7 +1094,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
         <button type="button" id="btn-days-1" class="active">今天</button>
         <button type="button" id="btn-days-2">前兩天</button>
         <button type="button" id="btn-days-3">前三天</button>
-        <input type="range" id="f-days-range" min="1" max="30" step="1" value="1" aria-label="拉選天數範圍">
+        <input type="range" id="f-days-range" min="1" max="14" step="1" value="1" aria-label="拉選天數範圍（今天+最多14天）">
         <span class="days-label" id="days-label">近 1 天</span>
       </div>
       <div class="member-filter" id="member-filter">
@@ -1172,12 +1177,12 @@ const INDEX_HTML: &str = r##"<!doctype html>
       <div class="name-tags" id="scam-kw-list"></div>
       <div class="muted-hint" style="margin-top:8px;">設定存於本機 state/scam-guard.json。安全保護：須同時開啟本開關、將該聊天室權限設為 auto、且 .env 開啟 SEND_ENABLED 與 SEND_ALLOW_SCAM_WARNING_RULE 才會自動引用回覆；同一聊天室 10 分鐘內最多只回一次。</div>
     </div>
-    <div class="card"><table class="kv" id="cfg-table"></table></div>
+    <div class="card"><table class="kv" id="cfg-table"></table><div class="muted-hint" style="margin-top:8px;">保留與匯出規劃：全部訊息 14 天滾動（拉桿 1～14 天）；建議與已回復保留 90 天；CSV 匯出保存規劃由本機 daemon 執行（目前規劃中，暫不實作）。</div></div>
   </section>
 </main>
 <script>
 (() => {
-  let state = { config: {}, inventory: {}, events: [], states: {}, suggestions: {}, requested: new Set(), permissions: {}, account: {}, sendLogs: [], myNames: [], chatConfig: {}, scamGuard: { enabled: false, muse_judge: true, reply_text: '', keywords: [] }, tab: 'muse', platform: '', rangeDays: 1, selectedMembers: new Set(), memberQuery: '' };
+  let state = { config: {}, inventory: {}, events: [], states: {}, suggestions: {}, requested: new Set(), ticked: new Set(), permissions: {}, account: {}, sendLogs: [], myNames: [], chatConfig: {}, scamGuard: { enabled: false, muse_judge: true, reply_text: '', keywords: [] }, tab: 'muse', platform: '', rangeDays: 1, selectedMembers: new Set(), memberQuery: '' };
 
   function matchesScamKeyword(item) {
     const sg = state.scamGuard || {};
@@ -1219,7 +1224,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
   }
 
   function cutoffDateStr(days) {
-    const n = Math.max(1, Math.min(30, Number(days) || 1));
+    const n = Math.max(1, Math.min(14, Number(days) || 1));
     const d = new Date();
     d.setHours(0, 0, 0, 0);
     d.setDate(d.getDate() - (n - 1));
@@ -1233,7 +1238,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
   }
 
   function updateDateFilterUi() {
-    const d = Math.max(1, Math.min(30, Number(state.rangeDays) || 1));
+    const d = Math.max(1, Math.min(14, Number(state.rangeDays) || 1));
     state.rangeDays = d;
     document.getElementById('f-days-range').value = String(d);
     document.getElementById('days-label').textContent = d === 1 ? '今天' : `近 ${d} 天`;
@@ -1468,7 +1473,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
     const chats = [...new Set(
       state.events
         .filter(e => !pf || e.platform === pf)
-        .map(e => e.chat_name)
+        .map(e => normChat(e.chat_name))
         .filter(Boolean)
     )].sort();
     sel.replaceChildren();
@@ -1683,12 +1688,30 @@ const INDEX_HTML: &str = r##"<!doctype html>
         bAdd.addEventListener('click', () => requestSuggestion(ev));
         actions.appendChild(bAdd);
       }
+      if (st === 'pending') {
+        const bDis = el('button', '', '略過');
+        bDis.addEventListener('click', () => setGroupStatus(allEvs, 'dismissed'));
+        actions.appendChild(bDis);
+      } else {
+        const bUndo = el('button', '', '還原為待回覆');
+        bUndo.addEventListener('click', () => setGroupStatus(allEvs, 'pending'));
+        actions.appendChild(bUndo);
+      }
     } else if (st === 'pending') {
-      const bDone = el('button', 'primary', list.length > 1 ? `✓ 全部打勾（${list.length} 則）` : '✓ 打勾（已回復）');
-      bDone.addEventListener('click', () => setGroupStatus(allEvs, 'done'));
+      const lblTick = el('label', 'chk');
+      const chkTick = document.createElement('input');
+      chkTick.type = 'checkbox';
+      chkTick.checked = state.ticked.has(ek);
+      chkTick.addEventListener('change', () => {
+        if (chkTick.checked) state.ticked.add(ek);
+        else state.ticked.delete(ek);
+        updateMuseBatchBtn();
+      });
+      lblTick.appendChild(chkTick);
+      lblTick.appendChild(document.createTextNode('Tick 勾選（批次送出）'));
       const bDis = el('button', '', '略過');
       bDis.addEventListener('click', () => setGroupStatus(allEvs, 'dismissed'));
-      actions.append(bDone, bDis);
+      actions.append(lblTick, bDis);
     } else {
       const bUndo = el('button', '', '還原為待回覆');
       bUndo.addEventListener('click', () => setGroupStatus(allEvs, 'pending'));
@@ -1696,6 +1719,11 @@ const INDEX_HTML: &str = r##"<!doctype html>
     }
     card.appendChild(actions);
     return card;
+  }
+
+  function updateMuseBatchBtn() {
+    const b = document.getElementById('btn-muse-batch-done');
+    if (b) b.textContent = `Tick 批次送出／標記完成（${state.ticked.size}）`;
   }
 
   function renderMemberFilter(scopedItems) {
@@ -1746,7 +1774,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
       const { ev } = item;
       if (permOf(ev.platform, ev.chat_id) === 'hidden') return false;
       if (pf && ev.platform !== pf) return false;
-      if (cf && ev.chat_name !== cf) return false;
+      if (cf && normChat(ev.chat_name) !== cf) return false;
       if (!inDateRange(ev, days)) return false;
       if (mode === '1' && !ev.pii_redacted) return false;
       if (mode === 'mention' && !isMentioned(item)) return false;
@@ -1783,7 +1811,12 @@ const INDEX_HTML: &str = r##"<!doctype html>
       museItems.forEach(item => mBox.appendChild(makeCard({ items: [item] }, 'pending', false)));
     }
 
-    const doneItems = deduped.filter(({ ev }) => statusOf(ev) !== 'pending' && permOf(ev.platform, ev.chat_id) !== 'hidden' && inDateRange(ev, days));
+    const validMuseKeys = new Set(museItems.map(it => eventKey(it.ev)));
+    for (const k of [...state.ticked]) {
+      if (!validMuseKeys.has(k)) state.ticked.delete(k);
+    }
+    updateMuseBatchBtn();
+    const doneItems = deduped.filter(({ ev }) => statusOf(ev) !== 'pending' && permOf(ev.platform, ev.chat_id) !== 'hidden');
     const doneGroups = groupConsecutive(doneItems, enableMerge);
     const dBox = document.getElementById('done-list');
     dBox.replaceChildren();
@@ -2185,6 +2218,29 @@ const INDEX_HTML: &str = r##"<!doctype html>
     }
   });
   document.getElementById('btn-refresh').addEventListener('click', refresh);
+  document.getElementById('btn-muse-select-all').addEventListener('click', () => {
+    const deduped = dedupEvents(state.events);
+    for (const { ev } of deduped) {
+      if (permOf(ev.platform, ev.chat_id) !== 'hidden' && statusOf(ev) === 'pending') {
+        const sg = state.suggestions[eventKey(ev)];
+        if (sg && sg.suggestion) state.ticked.add(eventKey(ev));
+      }
+    }
+    renderLists();
+  });
+  document.getElementById('btn-muse-clear').addEventListener('click', () => {
+    state.ticked.clear();
+    renderLists();
+  });
+  document.getElementById('btn-muse-batch-done').addEventListener('click', async () => {
+    if (!state.ticked.size) return alert('請先 Tick 勾選要處理的建議回覆');
+    const deduped = dedupEvents(state.events);
+    const targets = deduped.filter(({ ev }) => state.ticked.has(eventKey(ev))).map(x => x.ev);
+    if (!targets.length) return;
+    await setGroupStatus(targets, 'done');
+    state.ticked.clear();
+    updateMuseBatchBtn();
+  });
 
   refresh();
   setInterval(refresh, 15000);
