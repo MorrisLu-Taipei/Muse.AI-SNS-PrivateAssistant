@@ -3,25 +3,98 @@
 給其他 User 使用的個人 LINE / WeChat AI 特助（開發中，測試完成後可公開）。
 程式 repo：https://github.com/MorrisLu-Taipei/Muse.AI-SNS-PrivateAssistant
 
-## 系統流程圖
+## 系統架構圖
+
+誰跟誰連、資料放哪、邊界在哪，一張看完。重點：daemon 與 Muse 只在本機交接，不經 GitHub、不上雲端儲存；只有經遮罩的白名單欄位送 Muse AI（雲端）分析，不用地端 AI。
 
 ```mermaid
-flowchart LR
-  subgraph Local["User 本機（不開入站埠）"]
-    CFG[".env 設定（白名單 / 頻率 / 保留90天 / PII 開關）"]
-    SRC["資料來源 Spike：A 通知列 / B 加密 DB（並行實測）"]
-    FLT["白名單 + 黑名單排除 + PII Guardrail 遮罩 + 去重"]
-    GATE["本機預覽閘門（DRY_RUN=true 先確認）"]
-    INBOX["inbox/events/（daemon 唯寫、atomic write、90天清理）"]
-    MUSE["每 5 分鐘批次讀（可調 10 分鐘）；無新訊息不呼叫 AI"]
-    STATE["state/（Muse 唯寫：pending / done / dismissed + replied_at）"]
-    UI["SNS 專區 Dashboard（TODO + 建議回復 + 唯讀顯示設定參數）"]
-    CFG --> SRC --> FLT --> GATE --> INBOX --> MUSE
-    MUSE --> STATE
-    MUSE --> UI
-    UI -- "提醒 User 回復 / 標記已回" --> STATE
+flowchart TB
+  subgraph PC["User 本機 PC（不開入站埠）"]
+    direction TB
+    LINE["LINE / WeChat<br/>User 已登入"]
+    subgraph Daemon["Rust daemon（唯讀、無發送、無網路）"]
+      CFG[".env 設定<br/>白名單 / 黑名單 / 間隔 / PII 開關"]
+      SRC["資料來源 Spike<br/>A 通知列 / B 加密 DB 測試聊天室"]
+      FLT["過濾層<br/>白名單 + 黑名單排除<br/>PII Guardrail 遮罩 + 去重"]
+      GATE["預覽閘門<br/>DRY_RUN=true 只寫 outbox/"]
+      CFG --> SRC --> FLT --> GATE
+    end
+    subgraph Handoff["本機交接（單向分工、永不同改一檔）"]
+      EV["inbox/events/<br/>daemon 唯寫、append-only、atomic write"]
+      ST["state/<br/>Muse 唯寫<br/>pending / done / dismissed"]
+      OUT["outbox/<br/>盤點 / 預覽輸出"]
+    end
+    subgraph Muse["本機 Muse"]
+      BATCH["每 5 分鐘批次讀（可調 10 分鐘）<br/>無新訊息不呼叫 AI"]
+      UI["SNS 專區 Dashboard<br/>TODO + 建議回復 + 狀態"]
+      TRAY["工作列小 icon（規劃）<br/>啟動 / 停止 / 開 Dashboard"]
+      BATCH --> UI
+      TRAY -.-> UI
+    end
+    LINE --> SRC
+    GATE -->|確認後 DRY_RUN=false| EV
+    GATE -->|預覽| OUT
+    EV --> BATCH
+    BATCH --> ST
+    UI -->|打勾 = 已回復| ST
   end
+  CLOUD["Muse AI（雲端）<br/>只收經遮罩的白名單欄位"]
+  BATCH -.->|分析 / 摘要 / 建議回復| CLOUD
+  CLOUD -.-> BATCH
 ```
+
+邊界說明：
+
+| 邊界 | 規則 |
+|---|---|
+| daemon → inbox/events/ | 只新增事件，不改舊檔；先寫 .tmp 再 rename |
+| Muse → state/ | 只寫已讀 / 待回 / 已回復狀態，不回寫 events/ |
+| 本機 → Muse AI | 只送經 PII 遮罩的白名單欄位；OTP / 密碼 / 卡號 / 身分證不送 |
+| GitHub | 只放程式碼，不放聊天原文、不當中繼 |
+| 發送 | daemon 與 Muse 都不代發 LINE / WeChat，User 自己回 |
+
+## 作業流程圖
+
+從安裝到每天使用，照步驟走。菱形是判斷點，沒通過就停在該步，不要跳步。
+
+```mermaid
+flowchart TD
+  A["1. 安裝：clone repo<br/>複製 .env.example 為 .env"] --> B["2. 設定 .env<br/>白名單預設空 = 不收集<br/>填測試聊天室 / 間隔 / INBOX_DIR"]
+  B --> C["3. 盤點 POC<br/>cargo run --release -- --once"]
+  C --> D{"outbox 盤點正常？<br/>只有相對路徑、無帳號路徑"}
+  D -->|否| D1["看錯誤修正 .env / 路徑<br/>fail-closed，不硬跑"]
+  D1 --> C
+  D -->|是| E["4. 資料來源 Spike<br/>A 通知列 / B 加密 DB 並行實測<br/>B 限單一測試聊天室"]
+  E --> F{"讀得到測試訊息？<br/>漏訊可接受？"}
+  F -->|否| F1["換來源或停在 POC<br/>不承諾讀全部歷史"]
+  F -->|是| G["5. 預覽閘門 DRY_RUN=true<br/>本機看實際輸出"]
+  G --> H{"白名單 / 遮罩 / 去重<br/>都正確？"}
+  H -->|否| H1["改白黑名單與 PII 開關"]
+  H1 --> G
+  H -->|是| I["6. 建立 INBOX_DIR 目錄<br/>設 ACL 只給當前 User<br/>改 DRY_RUN=false 啟用"]
+  I --> J["7. daemon 常駐唯讀收集<br/>過濾 + 遮罩後寫 inbox/events/"]
+  J --> K{"Muse 每 5 分鐘批次<br/>有新訊息？"}
+  K -->|無| K1["不呼叫 AI，安靜等待"]
+  K1 --> K
+  K -->|有| L["8. 送經遮罩欄位給 Muse AI<br/>判斷要不要回 + 建議回復"]
+  L --> M["9. SNS 專區 TODO 提醒 User<br/>User 自己在 LINE / WeChat 回復"]
+  M --> N["10. Dashboard 打勾 = 已回復<br/>寫 state/ done + replied_at"]
+  N --> O["11. 保留 90 天自動清理<br/>events 與 done/dismissed<br/>pending 不清"]
+  O --> K
+  J -.->|PC 離線 / 登入失效 / 讀取失敗| P["退避重試 + Dashboard 顯示異常<br/>不代發、不硬闖"]
+  P -.-> J
+```
+
+日常作業節奏：
+
+| 頻率 | 做什麼 | 誰做 |
+|---|---|---|
+| 持續 | 唯讀收集白名單訊息、遮罩、寫 inbox/events/ | daemon |
+| 每 5 分鐘（可調 10） | 批次讀新訊息；無新訊息不呼叫 AI | Muse |
+| 有待回時 | Dashboard TODO + 建議回復提醒 | Muse → User |
+| 回復後 | 打勾記錄已回復，避免重複提醒 | User → state/ |
+| 每天 / 定期 | 清理 90 天前 events 與已完成項目 | Muse |
+| 異常時 | 退避重試、Dashboard 顯示狀態 | daemon / Muse |
 
 ## 架構原則
 
