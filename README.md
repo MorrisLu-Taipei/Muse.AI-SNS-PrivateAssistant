@@ -12,3 +12,4 @@ flowchart LR
 ```
 
 不用 GitHub、不用雲端。User：給其他人使用，.env 設定。
+不用地端 AI。
