@@ -387,10 +387,7 @@ pub fn collect_all(
 
         let platform = if ctx.want_line && exe_name == "line.exe" && class_name.contains("Window") {
             Some("line")
-        } else if ctx.want_wechat
-            && (exe_name == "weixin.exe" || exe_name == "wechat.exe")
-            && (class_name.contains("MainWindow") || class_name.contains("Chat"))
-        {
+        } else if ctx.want_wechat && (exe_name == "weixin.exe" || exe_name == "wechat.exe") {
             Some("wechat")
         } else {
             None
