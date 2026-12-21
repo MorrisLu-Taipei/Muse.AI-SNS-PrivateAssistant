@@ -5,6 +5,8 @@
 # Muse.AI SNS PrivateAssistant
 
 > **授權說明**：本專案可免費使用，但 **LOGO、工作列 icon 與「作者介紹」連結（https://morrislu-ai.tigerai.workers.dev/）不得修改或移除**，詳見 [`LICENSE`](LICENSE)。
+>
+> **非官方聲明**：本專案為獨立開源工具，與 LINE、WeChat、WhatsApp / Meta 或 Muse 無隸屬或背書關係。使用前請先閱讀 [`SECURITY.md`](SECURITY.md)、[`風險與知情同意`](docs/risk-and-consent.md) 與 [`商標聲明`](docs/trademark.md)。
 
 ## 版本更新紀錄摘要
 
@@ -292,6 +294,10 @@ flowchart TD
 - `docs/INSTALL_FOR_LOCAL_AGENT.md` — 安裝說明 #2（給本機 AI Agent）
 - `docs/SDD.md` — 系統設計文件（SDD：架構、三階段狀態彈窗、代發安全序列、資料契約）
 - `docs/lessons-learned-live-automation.md` — 實機踩雷與自動化經驗紀錄（獨立視窗、滾輪捲動、3 秒倒數提示、防誤判）
+- `SECURITY.md` — 安全政策與漏洞回報方式
+- `docs/risk-and-consent.md` — 風險揭露、知情同意與本機保留指引
+- `docs/trademark.md` — 商標與非官方聲明
+- `docs/reference-comparison.md` — 與同類開源專案（`whatsapp-muse-task-bridge`）之比較與借鏡清單
 - `docs/ai-agent-install-guide.md` — Windows 安裝與驗證 SOP（詳細版）
 - `系統流程圖.md` — 指向本 README（單一事實來源）
 
