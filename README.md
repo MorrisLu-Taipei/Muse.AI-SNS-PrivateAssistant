@@ -10,32 +10,44 @@
 
 | 日期 | 版本 / 項目 | 摘要 |
 |---|---|---|
-| 2026-12-21 | v0.6.0（待雲端定版驗收） | Tick 批次送出流程（`confirm` 勾選後批次排入、`auto` 僅處理新訊息）、詐騙引用回覆實機成功（Qt6 `LcListView` 滾輪捲動 + 誤判防詐公告排除）、監看設定 `monitored-chats.json` → `ack` 同步、保留 14/90 天與 CSV 匯出規劃、日期今天 + 14 天拉桿、略過放回全部訊息、移除打勾按鈕、聊天室下拉列聊天室名稱、深色金邊 3 秒倒數彈窗＋焦點歸還、lesson learn 與同步契約更新 |
+| 2026-12-21 | v0.6.0 | Tick 批次送出流程（`confirm` 勾選後批次排入、`auto` 僅處理新訊息）、詐騙引用回覆實機成功（Qt6 `LcListView` 滾輪捲動 + 誤判防詐公告排除）、監看設定 `monitored-chats.json` → `ack` 同步、保留 14/90 天與 CSV 匯出規劃、日期今天 + 14 天拉桿、略過放回全部訊息、移除打勾按鈕、聊天室下拉列聊天室名稱、深色金邊 3 秒倒數彈窗＋焦點歸還、lesson learn 與同步契約更新 |
 | 2026-12-21 | v0.5.1 | UIA 規則引擎、四級權限（`hidden`/`read`/`confirm`/`auto`）、帳號守衛、結構化 `error_code`、重試 3 次（`unknown` 禁重送）、獨立視窗優先（找不到才喚醒主視窗）、可選本機 MCP（預設關閉）、Dashboard port `8899` |
 
 ## 使用者情境故事：訊息很多，重要的卻漏回
 
 ### 問題
+早上九點，User 的手機開始震個不停。LINE 客戶問：「報價出來了嗎？」WeChat 家人問：「週末聚餐幾點？」群組裡有人 @ 他，訊息一則接一則往上衝。等他開完會回頭找，客戶那則已經被洗到看不見了——想起來的時候，已經過了半天，客戶也去找別人了。
 
-User 每天在 LINE 和 WeChat 之間切換：客戶問報價、家人約時間、群組裡有人 @ 他。訊息一多，真正需要回復的那幾則就被洗掉；等想起來，已經過了半天。更麻煩的是，他不想把私人聊天整包上傳雲端，也不想讓任何程式自己決定代替他發訊息——回什麼、什麼時候回，應該由他自己決定；但每則都切回 LINE / WeChat 貼上又很煩，他希望在 SNS 專區寫好、按送出，系統才照他核准的文字代發。
+他不是不想回，是訊息太多、太散。更麻煩的是，他不想把私人聊天整包上傳到雲端，也不想讓程式自己亂回話。回什麼、什麼時候回，應該他自己決定。但每回一則就要切回 LINE、切回 WeChat、複製貼上，光想就累。
 
 ### 故事
+User 不用自己裝程式，也不用看懂任何設定檔。他只要跟自己的 Muse 說一句：「幫我裝 LINE / WeChat 特助。」
 
-早上，User 在 `.env` 裡只填了三個他最在意的聊天室白名單，啟動工作列小 icon。daemon 安靜地在本機唯讀收集這些聊天室的新訊息，先過黑名單與敏感資訊遮罩（驗證碼、密碼、卡號先擋下），第一次先寫進預覽區讓他檢查：確認沒有多收、沒有漏遮，他才打開正式交接。
+Muse 就像一個能幹的助理，自己讀安裝說明、把程式裝好，然後只問他三件事：要監看哪幾個聊天室？你在每個聊天室裡叫什麼名字？（很多人每個群名字都不一樣，講清楚才分得出哪些是你自己說的話。）每個聊天室要怎麼處理——只看不回、回之前先給你確認、還是自動回？
 
-之後每 5 分鐘，本機 Muse 批次讀一次新訊息（沒有新訊息就不呼叫 AI）。中午休息時，User 打開 SNS 專區 Dashboard，看到三件待回覆：客戶的報價確認附了建議回復草稿、家人的聚餐時間、群組裡的一句提問。他改了兩句話，在 Dashboard 按「送出」、確認平台與聊天室無誤，系統才把他核准的文字代發到 LINE，送後回讀驗證成功就自動打勾——系統記下他已回復，不再重複提醒。晚上他再看一次，只剩一件不急的事，安心關機。
+問完，程式就在他自己的電腦裡安靜工作，只收他指定的那幾個聊天室，其他一律不碰，驗證碼、密碼這類敏感資訊先遮掉。
+
+訊息先存在他自己的電腦裡。Muse 每隔幾分鐘來讀一次：全部訊息放進「全部訊息」讓他隨時監看；真正需要回復的，Muse 先把前後文看完，整理成一張小卡——發生什麼事、為什麼要回、建議怎麼回，草稿都先寫好，放進「Muse.AI 建議回覆訊息」。如果有很重要的，Muse 直接在聊天裡敲他：「這則要回，我草稿準備好了。」
+
+中午休息，User 打開建議回覆，看到三件待回：客戶的報價、家人的聚餐、群組的提問。他一則一則看，改兩個字、補一句話，全部回完，把要送的打勾，按一次「一起送出」。只送一則也可以，打勾一則就送一則。
+
+按完他就把手機放下，去吃飯。程式在背景一則一則把訊息送回 LINE / WeChat，送之前螢幕跳出三秒倒數提醒他，而且會等他沒在打字才動，絕不跟他搶畫面、搶鍵盤。萬一送失敗，自動重試三次；三次都不行，Muse 會回來告訴他：「這則沒送出去，你手動處理一下。」不會默默消失。
+
+不想回的，按「略過」，就放回全部訊息，眼不見為淨。放了好幾天的舊訊息也不用回了，留在全部訊息當紀錄，十四天後自動滾掉。設成自動的聊天室，新訊息 Muse 判斷要回就直接送出，但舊訊息絕不洗版。最厲害的是，半夜有人在群組貼「換新群組、點連結加入」這種詐騙訊息，程式立刻引用那則訊息跳出來警告：「這可能是詐騙訊息，請勿加入。」群友還沒被騙，警告已經先到了。
+
+晚上，User 再打開看一次，待回清單空了，只剩一件不急的事。他安心關機——重要的訊息，再也沒有漏回過。
 
 ### 怎麼解決
+- **Agent 安裝、Agent 設定**：User 只說一句話，Muse 裝好並問聊天室設定，不用自己填設定檔。
+- **只收指定的聊天室**：沒指定的不讀、不記錄；敏感資訊先遮罩。
+- **訊息先放本機**：存在 User 自己的電腦，Muse 定時讀取同步，不經 GitHub；只有遮罩過的必要內容送 Muse 分析。
+- **Muse 先整理，User 再決定**：要回的才進建議清單，附上下文、摘要、建議草稿；User 全部回完打勾，一次一起送出，背景慢慢送，他去做別的事。
+- **自動有邊界**：自動只送新訊息；詐騙警告自動引用回覆；其他都要 User 打勾才送。
+- **保留有期限**：全部訊息保留 14 天滾動，建議與已回復保留 90 天，之後可匯出保存。
 
-- **只收白名單**：沒指定的聊天室一律不收，黑名單再排除敏感對象。
-- **資料不出本機儲存**：daemon 與 Muse 只在本機 `inbox/events/` 與 `state/` 交接，不經 GitHub、不上雲端儲存；只有經遮罩的白名單欄位送 Muse AI 分析。
-- **先預覽再放行**：首次啟用先看本機預覽輸出，確認無誤才正式收集。
-- **按送出才代發、絕不自動送出**：Muse 給待回覆清單與建議回復草稿；User 編輯後按送出並二次確認，系統才經本機 send queue 代發，送前防送錯聊天室檢查、送後回讀驗證。沒按送出就永遠不送（規格 `review/11_SEND_ON_CLICK_SPEC.md`，2026-12-20 18:22 實機送出驗證成功）。
-- **給其他 User 用**：每人改自己的 `.env`（白名單、間隔、保留天數）即可安裝，不用建私人 repo、不用共用資料。
+> 現況：v0.6.0 定版。實機引用回覆已驗證通過（2026-12-21 `status=sent`、`attempts=1`）。
 
-> 現況：實機引用回覆已驗證通過（2026-12-21 `status=sent`、`attempts=1`），目前版本號由雲端 Muse 控管定版 `v0.6.0`（本機已推送功能與文件待雲端驗收；repo 維持 private 待 Morris 拍板公開）。
-
-給其他 User 使用的個人 LINE / WeChat AI 特助（開發中，測試完成後可公開）。
+給其他 User 使用的個人 LINE / WeChat AI 特助。
 程式 repo：https://github.com/MorrisLu-Taipei/Muse.AI-SNS-PrivateAssistant
 
 ## 特別說明：雲端 Muse × 本機 AI 檔案橋接模式
@@ -129,7 +141,7 @@ flowchart TD
 
 ## 系統架構圖
 
-誰跟誰連、資料放哪、邊界在哪，一張看完。重點：daemon 收集只寫本機 `inbox/`；雲端 Muse 透過 User 本機 **Muse Windows App 配對裝置**的 `files.read` 直接唯讀本機檔案。代發（v0.3.0 已實作測通）走本機 `outbox/send-queue/`：User 在 Dashboard 按送出核准後，daemon sender 才送，絕不自動送出。**不用 GitHub 中繼、不用 Webhook、不用手動上傳、不用另外進雲端 inbox**；只有經遮罩的白名單欄位供 Muse AI 分析，不用地端 AI。
+誰跟誰連、資料放哪、邊界在哪，一張看完。重點：daemon 收集只寫本機 `inbox/`；雲端 Muse 透過 User 本機 **Muse Windows App 配對裝置**的 `files.read` 直接唯讀本機檔案。代發走本機 `outbox/send-queue/`：confirm 聊天室 User 全部回完 Tick 後按一次「一起送出」才批次送；auto 聊天室只自動送新訊息，詐騙警告自動引用回覆。**不用 GitHub 中繼、不用 Webhook、不用手動上傳、不用另外進雲端 inbox**；只有經遮罩的白名單欄位供 Muse AI 分析，不用地端 AI。
 
 ```mermaid
 flowchart TB
@@ -157,7 +169,7 @@ flowchart TB
     GATE -->|確認後 DRY_RUN=false| EV
     GATE -->|盤點 / 狀態| STATUS
     GATE -->|預覽| OUT
-    SQ -->|SEND_ENABLED=true 才讀<br/>防送錯檢查全過| SENDER["sender 模組（規格、未實作）<br/>輸入 + 送出 + 回讀驗證"]
+    SQ -->|SEND_ENABLED=true 才讀<br/>防送錯檢查全過| SENDER["sender 模組（已實作）<br/>輸入 + 送出 + 回讀驗證"]
     SENDER -->|僅 User 核准文字| LINE
     SENDER --> SLOG
     EV -.->|本機檔案，不上傳| APP
@@ -170,9 +182,9 @@ flowchart TB
     READ --> BATCH --> UI
   end
   APP <-->|配對裝置通道<br/>非 GitHub / 非 Webhook / 非手動上傳| READ
-  UI -->|User 按送出 + 二次確認<br/>絕不自動送出| SQ
+  UI -->|User Tick 後一起送出<br/>confirm 按才送 / auto 只送新訊息| SQ
   SLOG -.->|sent / failed / aborted / unknown| UI
-  UI -->|打勾 = 已回復| ST
+  UI -->|略過放回全部訊息| ST
   BATCH --> ST
   TRAY -.-> UI
 ```
@@ -198,10 +210,10 @@ flowchart TB
 
 ```mermaid
 flowchart TD
-  A["1. 安裝：clone repo<br/>複製 .env.example 為 .env"] --> B["2. 設定 .env<br/>白名單預設空 = 不收集<br/>填測試聊天室 / 間隔 / INBOX_DIR"]
+  A["1. 安裝：跟你的 Muse 說一句<br/>幫我裝 LINE / WeChat 特助"] --> B["2. Agent 問三件事<br/>監看聊天室 / 合併名稱 / 權限<br/>寫入本機設定"]
   B --> C["3. 盤點 POC<br/>cargo run --release -- --once"]
   C --> D{"outbox 盤點正常？<br/>只有相對路徑、無帳號路徑"}
-  D -->|否| D1["看錯誤修正 .env / 路徑<br/>fail-closed，不硬跑"]
+  D -->|否| D1["看錯誤修正設定 / 路徑<br/>fail-closed，不硬跑"]
   D1 --> C
   D -->|是| E["4. 資料來源 A2<br/>Windows UI Automation 唯讀<br/>重點群組彈出獨立視窗"]
   E --> F{"讀得到測試訊息？<br/>漏訊可接受？"}
@@ -218,10 +230,10 @@ flowchart TD
   K1 --> K
   K -->|有| L["8. Muse 用經遮罩欄位分析<br/>判斷要不要回 + 建議回復"]
   L --> M["9. SNS 專區 TODO 提醒 User<br/>User 編輯回復、按送出 + 二次確認<br/>（不按就永遠不送）"]
-  M --> M2{"10. send queue 防送錯檢查<br/>白名單 / 視窗身分 / 輸入框 / 回讀<br/>全過？（規格 review/11、未實作）"}
+  M --> M2{"10. send queue 防送錯檢查<br/>白名單 / 視窗身分 / 輸入框 / 回讀<br/>全過？"}
   M2 -->|否| M3["中止不送、TODO 維持 pending<br/>Dashboard 顯示原因"]
   M3 --> M
-  M2 -->|是| N["11. 代發 + 送後回讀驗證<br/>成功才打勾 = 已回復<br/>寫 state/ done + replied_at"]
+  M2 -->|是| N["11. 代發 + 送後回讀驗證<br/>成功記錄已回復<br/>寫 state/ done + replied_at"]
   N --> O["12. 保留 90 天自動清理<br/>daemon 清 events、Muse 清 done/dismissed<br/>pending 不清"]
   O --> K
   J -.->|PC 離線 / 登入失效 / 讀取失敗| P["退避重試 + Dashboard 顯示異常<br/>不硬送、不硬闖"]
@@ -235,8 +247,8 @@ flowchart TD
 | 持續 | 唯讀收集白名單訊息、遮罩、寫 inbox/events/ | daemon |
 | 每 5 分鐘（可調 10） | 雲端 Muse 經本機 Muse App 配對裝置 `files.read` 直接讀 `inbox/events/`、`inbox/status/`；無新訊息不呼叫 AI；不用 GitHub / Webhook / 上傳 | Muse |
 | 有待回時 | Dashboard TODO + 建議回復提醒 | Muse → User |
-| 回復時 | User 在 Dashboard 按送出核准，daemon sender 防送錯檢查後代發並回讀驗證；絕不自動送出 | User → send queue → daemon |
-| 回復後 | 打勾記錄已回復，避免重複提醒 | User / 代發成功 → state/ |
+| 回復時 | confirm：User 全部回完 Tick 後一起送出；auto：只自動送新訊息；daemon 防送錯檢查後代發並回讀驗證 | User → send queue → daemon |
+| 回復後 | 記錄已回復（保留 90 天），避免重複提醒；略過放回全部訊息 | User / 代發成功 → state/ |
 | 每天 / 定期 | 清理 90 天前 events（daemon）與 done/dismissed（Muse，保護 pending） | daemon / Muse |
 | 異常時 | 退避重試、Dashboard 顯示狀態 | daemon / Muse |
 
@@ -244,7 +256,7 @@ flowchart TD
 
 - **不用 GitHub 當中繼、不用雲端儲存**：聊天原文不進 GitHub repo，避免明文上雲、Git 雙寫衝突、history 永久留存。daemon 只寫本機 `inbox/events/`，Muse 只寫 `state/`，兩邊永不同改同一檔。
 - **不用地端 AI，隱私邊界講清楚**：分析統一使用 Muse AI（雲端），不用地端 AI；不經 GitHub 儲存，會送經遮罩的白名單訊息欄位給 Muse AI。所以進 inbox 前必做敏感資訊遮罩（OTP、密碼、卡號、身分證字號），黑名單聊天室永不收集。
-- **收集唯讀、代發僅限按送出**：收集器沒有發送功能、沒有網路連線程式碼；白名單預設空 = 不收集任何聊天室。代發 sender 為獨立模組、預設關閉（`SEND_ENABLED=false`），只送 User 在 Dashboard 按送出核准的文字，絕不自動送出（規格 `review/11_SEND_ON_CLICK_SPEC.md`，2026-12-20 18:22 實機送出驗證成功）。
+- **收集唯讀、代發有邊界**：只收指定聊天室。confirm 沒 Tick 一起送出永遠不送；auto 只自動送新訊息不洗版；詐騙警告自動引用回覆。失敗重試三次，都失敗通知 User 手動。
 - **預覽閘門**：`DRY_RUN=true`（預設）只寫本機 `outbox/` 預覽，User 確認輸出無誤、且先建立 `INBOX_DIR` 目錄後才改 `false`（盤點寫 `inbox/status/`，正式事件才寫 `inbox/events/`）。
 - **工作列小 icon**（規劃）：啟動 / 停止，點開 SNS 專區看有沒有裝好與目前狀態。
 
@@ -259,7 +271,7 @@ flowchart TD
 需求：Rust >= 1.65（`src/main.rs` 用到 `let ... else`）。
 
 1. clone 本 repo。
-2. 複製 `.env.example` 改名 `.env`，填白名單、讀取間隔、inbox 路徑。設定只有 `.env` 一套，不要把 token / 密碼寫進去（本程式不需要 GitHub token）。
+2. 跟你的 Muse 說：「幫我裝 LINE / WeChat 特助。」Muse 自己讀安裝說明裝好，只問你三件事：監看哪幾個聊天室、你在裡面叫什麼名字、每個聊天室怎麼處理。設定檔是 Agent 的事，你不用填。
 3. 先跑盤點 POC：`cargo run --release -- --once`
 4. 看 `outbox/inventory-latest.json`（只有相對路徑 / 大小 / 時間，無訊息內容、無本機帳號路徑），確認無誤再往下。
 
@@ -306,8 +318,8 @@ OTP/驗證碼、密碼關鍵字後的值、信用卡號、身分證字號、台�
 - F1 AI：不用地端 AI，統一 Muse AI（雲端）；不經 GitHub 儲存。
 - F2 資料來源已定案 A2 UI Automation（取代原 A/B Spike 計畫）；待補測：最小化/遮擋、版本更新 parser、獨立視窗去重。
 - F3 頻率：MUSE_ANALYZE_INTERVAL_SEC 預設 300（5 分鐘），可調 600；無新訊息不呼叫 AI。
-- F4 回復閉環：SNS 專區 TODO（含 suggested_reply）打勾 = 已回復，寫 state/ status=done + replied_at；以 platform+chat_id+message_id 防重複。
-- F7 代發（2026-12-20 核准、規格 review/11、尚未實作）：User 在 SNS 專區按送出 + 二次確認才代發，經本機 outbox/send-queue；絕不自動送出（approved_by 只能 user_click）、防送錯聊天室檢查全過才送、送後回讀驗證、unknown 不重送、SEND_ENABLED 預設關閉 + kill switch。
+- F4 回復閉環：建議回覆 Tick 後一起送出，成功記錄已回復（90 天）；略過放回全部訊息（14 天滾動）。
+- F7 代發：confirm Tick 一起送出才代發；auto 只送新訊息；詐騙警告自動引用。防送錯檢查、送後回讀、unknown 不重送、失敗重試三次。
 - F5 PII Guardrail：daemon 內建、.env 開關；高危（OTP/密碼/API Key/卡號/身分證）預設 true，手機/Email 預設 false；黑名單整則丟棄；異常 fail-closed；事件標 pii_redacted/redacted_types，絕不留原文。單元測試規劃：各類正例遮罩、誤殺（日期/一般數字）、開關關閉行為、黑名單丟棄。
 - F6 保留：RETENTION_DAYS 預設 90：daemon 清除 inbox/events/ 過期事件、Muse 清除 state/ 已完成（done/dismissed）項目；保護 pending 未完成 TODO 不清；0 = 手動清。Dashboard 唯讀顯示非機密參數（RETENTION_DAYS、MUSE_ANALYZE_INTERVAL_SEC、DRY_RUN、白/黑名單數量、PII 開關），不顯示憑證。
 - FileStorage 備註：盤點跳過 FileStorage（一般 DB 在 Msg/）；POC 實測若特定版本 DB 在其下再調整。
