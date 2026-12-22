@@ -12,7 +12,7 @@
 
 | 日期 | 版本 / 項目 | 摘要 |
 |---|---|---|
-| 2026-12-21 | v0.6.0 | Tick 批次送出流程（`confirm` 勾選後批次排入、`auto` 僅處理新訊息）、詐騙引用回覆實機成功（Qt6 `LcListView` 滾輪捲動 + 誤判防詐公告排除）、監看設定 `monitored-chats.json` → `ack` 同步、保留 14/90 天與 CSV 匯出規劃、日期今天 + 14 天拉桿、略過放回全部訊息、移除打勾按鈕、聊天室下拉列聊天室名稱、深色金邊 3 秒倒數彈窗＋焦點歸還、lesson learn 與同步契約更新 |
+| 2026-12-22 | v0.6.0 | 正式版：RAII `ComGuard` 修復 COM 提前釋放崩潰（18 處）、穩定去重（移除 UIA `sequence`）、三階段 `CountdownPopup`（正中央 3 秒倒數 → 頂部可穿透橫幅 → 結果閃示）、Tick 批次流程、詐騙引用回覆實機成功（Qt6 `LcListView` 滾輪捲動 + 誤判排除）、`monitored-chats.json` → `ack`、14/90 天與 CSV 規劃、`SDD.md` 與開源治理文件（`SECURITY.md` / `risk-and-consent` / `trademark`）、`actions/checkout` v7 |
 | 2026-12-21 | v0.5.1 | UIA 規則引擎、四級權限（`hidden`/`read`/`confirm`/`auto`）、帳號守衛、結構化 `error_code`、重試 3 次（`unknown` 禁重送）、獨立視窗優先（找不到才喚醒主視窗）、可選本機 MCP（預設關閉）、Dashboard port `8899` |
 
 ## 使用者情境故事：訊息很多，重要的卻漏回
