@@ -423,6 +423,20 @@ pub fn collect_all(
 }
 
 #[cfg(windows)]
+pub(crate) struct ComGuard(pub bool);
+
+#[cfg(windows)]
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
 pub fn collect_all_with_rules(
     line_whitelist: &[String],
     wechat_whitelist: &[String],
@@ -436,7 +450,7 @@ pub fn collect_all_with_rules(
 
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER,
         COINIT_MULTITHREADED,
     };
     use windows::Win32::System::Threading::{
@@ -525,8 +539,9 @@ pub fn collect_all_with_rules(
     let mut errors = 0usize;
 
     unsafe {
-        let com_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let did_init = com_hr.is_ok();
+        // RAII guard declared FIRST so Rust drops all COM objects (automation, true_cond,
+        // elements, arrays) BEFORE CoUninitialize() runs on ANY return path.
+        let _com_guard = ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
 
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut EnumCtx as isize));
 
@@ -535,9 +550,6 @@ pub fn collect_all_with_rules(
         let automation = match automation {
             Ok(a) => a,
             Err(e) => {
-                if did_init {
-                    CoUninitialize();
-                }
                 return Err(format!("無法初始化 Windows UI Automation: {e}"));
             }
         };
@@ -592,10 +604,6 @@ pub fn collect_all_with_rules(
                 Some(perms),
             );
             all_events.extend(evs);
-        }
-
-        if did_init {
-            CoUninitialize();
         }
     }
 

@@ -715,7 +715,7 @@ fn locate_target_input(
 ) -> Result<(windows::Win32::Foundation::HWND, usize), String> {
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER,
         COINIT_MULTITHREADED,
     };
     use windows::Win32::System::Threading::{
@@ -793,12 +793,9 @@ fn locate_target_input(
     };
 
     unsafe {
-        let did_init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let _com_guard = uia::ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));
         if ctx.hwnds.is_empty() && ctx.hidden_main_hwnds.is_empty() {
-            if did_init {
-                CoUninitialize();
-            }
             return Err("window_not_found: 找不到目標程式主視窗（可能未啟動）".to_string());
         }
         let auto_res: Result<IUIAutomation, _> =
@@ -806,9 +803,6 @@ fn locate_target_input(
         let automation = match auto_res {
             Ok(a) => a,
             Err(e) => {
-                if did_init {
-                    CoUninitialize();
-                }
                 return Err(format!("UIA 初始化失敗: {e}"));
             }
         };
@@ -936,9 +930,6 @@ fn locate_target_input(
         }
         let ScanResult { matched, saw_header, saw_input, active_headers, .. } = scan;
 
-        if did_init {
-            CoUninitialize();
-        }
         match matched.len() {
             1 => Ok(matched[0]),
             n if n > 1 => Err("ambiguous_window: 找到多個同名目標聊天室視窗，安全中止".to_string()),
@@ -1303,7 +1294,7 @@ fn execute_live_send_inner(cmd: &SendCommand, line_send_key: &str) -> (&'static 
     use windows::core::{Interface, BSTR};
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER,
         COINIT_MULTITHREADED,
     };
     use windows::Win32::System::DataExchange::{
@@ -1424,29 +1415,23 @@ fn execute_live_send_inner(cmd: &SendCommand, line_send_key: &str) -> (&'static 
     let _restore_fg = RestoreFg(unsafe { GetForegroundWindow() });
 
     unsafe {
-        let did_init = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+        let _com_guard = uia::ComGuard(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
         let auto_res: Result<IUIAutomation, _> =
             CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER);
         let automation = match auto_res {
             Ok(a) => a,
             Err(e) => {
-                if did_init {
-                    CoUninitialize();
-                }
                 return ("aborted", format!("UIA 初始化失敗: {e}"));
             }
         };
         let Ok(true_cond) = automation.CreateTrueCondition() else {
-            if did_init { CoUninitialize(); }
-            return ("aborted", "UIA CreateTrueCondition 失敗".to_string());
+                        return ("aborted", "UIA CreateTrueCondition 失敗".to_string());
         };
         let Ok(root_el) = automation.ElementFromHandle(target_hwnd) else {
-            if did_init { CoUninitialize(); }
-            return ("aborted", "無法取得目標視窗 UIA 元素".to_string());
+                        return ("aborted", "無法取得目標視窗 UIA 元素".to_string());
         };
         let Ok(arr) = root_el.FindAll(TreeScope_Descendants, &true_cond) else {
-            if did_init { CoUninitialize(); }
-            return ("aborted", "無法列舉視窗元素".to_string());
+                        return ("aborted", "無法列舉視窗元素".to_string());
         };
         let len = arr.Length().unwrap_or(0).min(10_000);
         let mut input_el = None;
@@ -1483,21 +1468,18 @@ fn execute_live_send_inner(cmd: &SendCommand, line_send_key: &str) -> (&'static 
         }
 
         let Some(input) = input_el else {
-            if did_init { CoUninitialize(); }
-            return ("aborted", "找不到唯一目標輸入框".to_string());
+                        return ("aborted", "找不到唯一目標輸入框".to_string());
         };
         let Ok(vp) = input
             .GetCurrentPattern(UIA_ValuePatternId)
             .and_then(|p| p.cast::<IUIAutomationValuePattern>())
         else {
-            if did_init { CoUninitialize(); }
-            return ("aborted", "輸入框不支援 ValuePattern".to_string());
+                        return ("aborted", "輸入框不支援 ValuePattern".to_string());
         };
 
         // Re-check empty before filling
         if !vp.CurrentValue().map(|b| b.to_string()).unwrap_or_default().is_empty() {
-            if did_init { CoUninitialize(); }
-            return ("aborted", "填入前發現輸入框已有文字，保留草稿".to_string());
+                        return ("aborted", "填入前發現輸入框已有文字，保留草稿".to_string());
         }
 
         // Focus target window & input box
@@ -1582,8 +1564,7 @@ fn execute_live_send_inner(cmd: &SendCommand, line_send_key: &str) -> (&'static 
                 }
             }
             if quote_els.is_empty() {
-                if did_init { CoUninitialize(); }
-                return ("aborted", "quote_text 找不到可見的目標訊息，中止（不誤發無引用回覆）".to_string());
+                                return ("aborted", "quote_text 找不到可見的目標訊息，中止（不誤發無引用回覆）".to_string());
             }
             // Pick the newest (bottom-most) matching message and bring it into the visible list viewport.
             // Qt6 LcListView items do not implement ScrollItemPattern, so fall back to MOUSEEVENTF_WHEEL.
@@ -1627,8 +1608,7 @@ fn execute_live_send_inner(cmd: &SendCommand, line_send_key: &str) -> (&'static 
             let mut target_r = match target_el.CurrentBoundingRectangle() {
                 Ok(r) => r,
                 Err(_) => {
-                    if did_init { CoUninitialize(); }
-                    return ("aborted", "quote_text 找不到目標訊息座標，中止（不誤發無引用回覆）".to_string());
+                                        return ("aborted", "quote_text 找不到目標訊息座標，中止（不誤發無引用回覆）".to_string());
                 }
             };
             let mut stuck_count = 0usize;
@@ -1671,8 +1651,7 @@ fn execute_live_send_inner(cmd: &SendCommand, line_send_key: &str) -> (&'static 
                 || cx < view_r.left
                 || cx > view_r.right
             {
-                if did_init { CoUninitialize(); }
-                return (
+                                return (
                     "aborted",
                     format!(
                         "quote_text 目標訊息仍在視窗外（rect={}..{}, view={}..{}），中止（不誤發無引用回覆）",
@@ -1725,8 +1704,7 @@ fn execute_live_send_inner(cmd: &SendCommand, line_send_key: &str) -> (&'static 
                 }
             }
             if !clicked_reply {
-                if did_init { CoUninitialize(); }
-                return ("aborted", "找不到右鍵選單「回覆/引用」項目，中止（不誤發無引用回覆）".to_string());
+                                return ("aborted", "找不到右鍵選單「回覆/引用」項目，中止（不誤發無引用回覆）".to_string());
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
             let _ = input.SetFocus();
@@ -1736,30 +1714,26 @@ fn execute_live_send_inner(cmd: &SendCommand, line_send_key: &str) -> (&'static 
         // Fill using verified per-platform recipe (review/12)
         if cmd.platform == "wechat" {
             if vp.SetValue(&BSTR::from(cmd.text.as_str())).is_err() {
-                if did_init { CoUninitialize(); }
-                return ("aborted", "WeChat SetValue 失敗".to_string());
+                                return ("aborted", "WeChat SetValue 失敗".to_string());
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
             let rb = vp.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
             if rb != cmd.text {
                 let _ = vp.SetValue(&BSTR::from(""));
-                if did_init { CoUninitialize(); }
-                return ("aborted", "WeChat 回讀不符，已清空並中止".to_string());
+                                return ("aborted", "WeChat 回讀不符，已清空並中止".to_string());
             }
             if let Some(btn) = send_btn_el {
                 let enabled = btn.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(false);
                 if !enabled {
                     let _ = vp.SetValue(&BSTR::from(""));
-                    if did_init { CoUninitialize(); }
-                    return ("aborted", "WeChat 傳送按鈕仍為停用，已清空並中止".to_string());
+                                        return ("aborted", "WeChat 傳送按鈕仍為停用，已清空並中止".to_string());
                 }
             }
         } else {
             // LINE: clipboard backup + Ctrl+V paste + restore (IME-proof!)
             let prev_clip = read_clipboard_text();
             if !write_clipboard_text(&cmd.text) {
-                if did_init { CoUninitialize(); }
-                return ("aborted", "剪貼簿寫入失敗，中止送出".to_string());
+                                return ("aborted", "剪貼簿寫入失敗，中止送出".to_string());
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
             send_key_combo(&[VK_CONTROL, VK_V]);
@@ -1772,8 +1746,7 @@ fn execute_live_send_inner(cmd: &SendCommand, line_send_key: &str) -> (&'static 
             }
             let rb = vp.CurrentValue().map(|b| b.to_string()).unwrap_or_default();
             if rb != cmd.text {
-                if did_init { CoUninitialize(); }
-                return ("aborted", "LINE 貼上後回讀不符（避免 IME 亂碼誤發）".to_string());
+                                return ("aborted", "LINE 貼上後回讀不符（避免 IME 亂碼誤發）".to_string());
             }
         }
 
@@ -1793,8 +1766,7 @@ fn execute_live_send_inner(cmd: &SendCommand, line_send_key: &str) -> (&'static 
             .unwrap_or(false);
         let val_ok = vp.CurrentValue().map(|b| b.to_string()).unwrap_or_default() == cmd.text;
         if !(fg_ok && focused_ok && val_ok) {
-            if did_init { CoUninitialize(); }
-            return ("aborted", "送出前焦點或內容雙鎖失敗，中止".to_string());
+                        return ("aborted", "送出前焦點或內容雙鎖失敗，中止".to_string());
         }
 
         if cmd.platform == "line" && line_send_key == "ctrl_enter" {
@@ -1826,9 +1798,6 @@ fn execute_live_send_inner(cmd: &SendCommand, line_send_key: &str) -> (&'static 
                     }
                 }
             }
-        }
-        if did_init {
-            CoUninitialize();
         }
         if after_empty && seen_msg {
             ("sent", "已送出並回讀確認".to_string())
